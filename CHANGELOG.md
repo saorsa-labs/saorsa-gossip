@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
+### Added
+
+- **Hop-local priority hint wire capability (`CAP_PRIORITY_HINT_V1`, #99, #150).**
+  Adds capability bit `CAP_PRIORITY_HINT_V1 = 1 << 4` in `saorsa-gossip-types`
+  with a 7-byte hop-local prefix (`b"\xffSGPH\x01"` + tag `0 = Bulk`, `2 = Critical`;
+  `Normal` stays unprefixed for 0 B steady-state overhead, and tag `1` is rejected
+  on ingress). Strips the prefix at the `PolicyTransport::send_to_peer` choke
+  point and on ingress in `peek_message_kind`, `inspect_message_header`,
+  `dispatch_message`, `recovery_intent_key`, and `handle_local_origin_iwant`,
+  exposing `InspectedMessageHeader::priority_hint: Option<TopicPriority>`
+  (unauthenticated hint until message verification) so downstream transports
+  can prioritize critical control traffic under ingress pressure.
+- **Public `GossipRuntime` bulk, lifecycle, PubSub-control, and membership-event APIs (#20, #150).**
+  - Adds `GossipRuntime::set_bulk_handler`, `clear_bulk_handler`, and `send_bulk`.
+  - Adds `GossipRuntime::start() -> Result<GossipRuntimeHandle>` with pre-spawn
+    `RunningFlagGuard`, bounded `Semaphore(16)` bulk handler concurrency, and
+    authenticated PubSub dispatch.
+  - Exposes `GossipRuntime::pubsub_admission()` and `pubsub_peer_scoring()`
+    sharing the same concrete `Arc` instances as the public trait fields (via
+    `impl PubSub for Arc<T>` and `impl Membership for Arc<T>`).
+  - Adds a unified `MembershipEvent` broadcast stream (`ActivePeerAdded`,
+    `ActivePeerRemoved`, `PassivePeerAdded`, `PassivePeerRemoved`,
+    `SwimStateChanged`, `SwimPeerRemoved`) across HyParView and SWIM.
+
+### Changed
+
+- **Minor version bump (0.6.1 -> 0.7.0) and `ant-quic` pinned to `=0.31.0`.**
+  - Upgrades pinned `ant-quic` from `=0.29.0` to `=0.31.0` (bringing MASQUE
+    datagram multiplexing `DatagramMuxV1`, header compression & ECN, Wave 4
+    Phase 4A-1/4A-2 CID pool 16 + `MultiplexedUdpSocket`, Wave 3 Part B2
+    stateless Retry + path-adaptive keepalives, live-epoch & bootstrap
+    blocklist APIs, ACK-v2 admission hooks, MASQUE liveness/rate-limit fixes,
+    and `chrono` -> `time`).
+  - `saorsa_gossip_pubsub::InspectedMessageHeader` adds public field
+    `priority_hint: Option<TopicPriority>`. Struct literals in downstream code
+    need `priority_hint: None`.
+  - README install snippets updated to `saorsa-gossip = "0.7"`.
+
+### Fixed
+
+- **Upgrade `lru` to `0.18.2+` for `RUSTSEC-2026-0253` (#126, #149).**
+
 ## [0.6.1] - 2026-11-25
 
 Hardening of the 0.6.0 capability-gated pure-PQC wire (Wave 2). No wire-format

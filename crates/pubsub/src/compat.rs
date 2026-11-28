@@ -1188,7 +1188,35 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
         stream: GossipStreamType,
         bytes: Bytes,
     ) -> Result<()> {
-        if crate::control_batch::is_control_batch(&bytes) {
+        // Issue #99: strip any hop-local priority hint prefix first so hinted
+        // frames pass through every single transport-layer choke point
+        // (session pinning, capability re-checks, ADR-013 legacy-compat
+        // prohibitions, and key-cache outbound accounting).
+        let (priority_hint, inner_bytes) = match crate::key_cache::strip_priority_hint(&bytes)? {
+            (Some(hint), _) => {
+                let cache = self
+                    .key_cache
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("key-cache transport state unavailable"))?;
+                let session = self.authenticated_session(peer).ok_or_else(|| {
+                    anyhow!("priority hint prefix requires authenticated session")
+                })?;
+                {
+                    let state = cache.lock().map_err(|_| anyhow!("key cache poisoned"))?;
+                    ensure!(
+                        state.supports_cap(session, crate::key_cache::CAP_PRIORITY_HINT_V1),
+                        "priority hint capability expired before send"
+                    );
+                }
+                (
+                    Some((hint, session)),
+                    bytes.slice(crate::key_cache::PRIORITY_HINT_PREFIX_LEN..),
+                )
+            }
+            (None, _) => (None, bytes.clone()),
+        };
+
+        if crate::control_batch::is_control_batch(&inner_bytes) {
             let cache = self
                 .key_cache
                 .as_ref()
@@ -1196,7 +1224,13 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
             let session = self
                 .authenticated_session(peer)
                 .ok_or_else(|| anyhow!("unsigned control batch requires authenticated session"))?;
-            crate::control_batch::preflight_framed_control_batch(&bytes, |topic| {
+            if let Some((_, hint_session)) = priority_hint {
+                ensure!(
+                    hint_session == session,
+                    "priority hint session changed before control batch send"
+                );
+            }
+            crate::control_batch::preflight_framed_control_batch(&inner_bytes, |topic| {
                 ensure!(
                     !self.migration.registered(topic),
                     "unsigned control batch forbidden on registered legacy-compat topic"
@@ -1225,7 +1259,7 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
                 )
                 .await;
         }
-        if crate::key_cache::is_v3(&bytes) {
+        if crate::key_cache::is_v3(&inner_bytes) {
             let cache = self
                 .key_cache
                 .as_ref()
@@ -1233,7 +1267,13 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
             let session = self
                 .authenticated_session(peer)
                 .ok_or_else(|| anyhow!("v3 send requires authenticated session"))?;
-            let decoded = crate::key_cache::decode(&bytes)?;
+            if let Some((_, hint_session)) = priority_hint {
+                ensure!(
+                    hint_session == session,
+                    "priority hint session changed before v3 send"
+                );
+            }
+            let decoded = crate::key_cache::decode(&inner_bytes)?;
             let (topic, header_version, signer, reference) = match decoded {
                 crate::key_cache::Decoded::Full(message, signer) => {
                     (message.header.topic, message.header.version, signer, false)
@@ -1277,7 +1317,7 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
         // reply, AE push, stranded retry, or deferred reply) can leak a v3
         // header onto a peer lacking confirmed `CAP_CONTENT_BOUND_MSG_ID` or
         // onto a registered legacy-compat topic.
-        if bytes.first() == Some(&3) {
+        if inner_bytes.first() == Some(&3) {
             let cache = self
                 .key_cache
                 .as_ref()
@@ -1285,6 +1325,12 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
             let session = self
                 .authenticated_session(peer)
                 .ok_or_else(|| anyhow!("MessageHeader v3 requires authenticated session"))?;
+            if let Some((_, hint_session)) = priority_hint {
+                ensure!(
+                    hint_session == session,
+                    "priority hint session changed before MessageHeader v3 send"
+                );
+            }
             let has_registered_topics = !self
                 .migration
                 .state
@@ -1294,7 +1340,7 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
                 .is_empty();
             if has_registered_topics {
                 let (header, _) =
-                    postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&bytes)
+                    postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&inner_bytes)
                         .map_err(|e| anyhow!("invalid MessageHeader v3 frame: {e}"))?;
                 ensure!(
                     !self.migration.registered(header.topic),
@@ -1308,7 +1354,7 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
                     "MessageHeader v3 requires negotiated CAP_CONTENT_BOUND_MSG_ID"
                 );
             }
-            record_legacy_full_outbound(self.key_cache.as_ref(), &bytes);
+            record_legacy_full_outbound(self.key_cache.as_ref(), &inner_bytes);
             return self
                 .inner
                 .send_to_peer_guarded(
@@ -1332,8 +1378,46 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
             .topics
             .is_empty();
         if !enabled {
-            record_legacy_full_outbound(self.key_cache.as_ref(), &bytes);
-            return self.inner.send_to_peer(peer, stream, bytes).await;
+            record_legacy_full_outbound(self.key_cache.as_ref(), &inner_bytes);
+            if let Some((_, hint_session)) = priority_hint {
+                return self
+                    .inner
+                    .send_to_peer_guarded(
+                        peer,
+                        stream,
+                        Arc::new(move |actual| {
+                            ensure!(
+                                actual == hint_session,
+                                "priority hint session changed before send"
+                            );
+                            Ok(bytes.clone())
+                        }),
+                    )
+                    .await;
+            }
+            return self.inner.send_to_peer(peer, stream, inner_bytes).await;
+        }
+        if let Some((_, hint_session)) = priority_hint {
+            let (header, _) =
+                postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&inner_bytes)
+                    .map_err(|e| anyhow!("invalid hinted legacy frame: {e}"))?;
+            if !self.migration.registered(header.topic) {
+                record_legacy_full_outbound(self.key_cache.as_ref(), &inner_bytes);
+                return self
+                    .inner
+                    .send_to_peer_guarded(
+                        peer,
+                        stream,
+                        Arc::new(move |actual| {
+                            ensure!(
+                                actual == hint_session,
+                                "priority hint session changed before send"
+                            );
+                            Ok(bytes.clone())
+                        }),
+                    )
+                    .await;
+            }
         }
         self.migration
             .send(
@@ -1342,7 +1426,7 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
                 self.key_cache.clone(),
                 peer,
                 stream,
-                bytes,
+                inner_bytes,
             )
             .await
     }

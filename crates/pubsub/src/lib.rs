@@ -3569,15 +3569,17 @@ pub struct InspectedMessageHeader {
     /// consumers must leave its handling to SG rather than registering it as
     /// an application relay topic.
     pub hop_local_control: bool,
-    /// Optional hop-local [`TopicPriority`] pre-classification hint sent by an
-    /// adjacent peer that negotiated `CAP_PRIORITY_HINT_V1` (issue #99).
+    /// Optional unauthenticated hop-local [`TopicPriority`] pre-classification
+    /// hint parsed from the 7-byte wire prefix (issue #99).
     ///
-    /// Intended strictly as a cheap fallback for **unregistered** topics under
-    /// receive-pump pressure (e.g., a relay forwarding a third-party dynamic
-    /// Critical topic it has not subscribed to). Locally registered topics
-    /// should always prefer the receiver's own authoritative priority registry,
-    /// and this hint never substitutes for signature verification or admission
-    /// control.
+    /// Because [`inspect_message_header`] is a pure pre-dispatch byte parse
+    /// (run before session capability checks or ML-DSA verification), this
+    /// value is **unauthenticated and attacker-controlled** until verified by
+    /// dispatch. Intended strictly as a cheap fallback for **unregistered**
+    /// topics under receive-pump pressure; locally registered topics MUST
+    /// prefer the receiver's own authoritative priority registry, and consumers
+    /// that exempt hinted frames from shedding should budget that exemption so
+    /// a malicious peer cannot bypass shedding unconditionally.
     pub priority_hint: Option<TopicPriority>,
 }
 
@@ -8298,15 +8300,18 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         key_hasher.update(&topic.to_bytes());
         key_hasher.update(peer.as_bytes());
         key_hasher.update(op.as_bytes());
-        let key_cache_wire = key_cache::is_v3(bytes);
+        let inner = key_cache::strip_priority_hint(bytes)
+            .map(|(_, inner)| inner)
+            .unwrap_or(bytes);
+        let key_cache_wire = key_cache::is_v3(inner);
         let message = if key_cache_wire {
-            key_cache::decode(bytes).ok().map(|decoded| match decoded {
+            key_cache::decode(inner).ok().map(|decoded| match decoded {
                 key_cache::Decoded::Full(message, _) | key_cache::Decoded::Ref(message, _) => {
                     message
                 }
             })
         } else {
-            postcard::take_from_bytes::<GossipMessage>(bytes)
+            postcard::take_from_bytes::<GossipMessage>(inner)
                 .ok()
                 .filter(|(_, trailing)| trailing.is_empty())
                 .map(|(message, _)| message)
@@ -8796,6 +8801,28 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     /// entry. It never falls through to unrestricted IWANT service.
     pub async fn handle_local_origin_iwant(&self, from: PeerId, data: Bytes) -> Result<bool> {
         let decode_started = Instant::now();
+        let (priority_hint, _) = key_cache::strip_priority_hint(&data).inspect_err(|_| {
+            self.stage_stats.record_decode_failed();
+        })?;
+        let data = if priority_hint.is_some() {
+            let session = self.transport.authenticated_session(from).ok_or_else(|| {
+                self.stage_stats.record_decode_failed();
+                anyhow!("priority hint prefix requires authenticated session")
+            })?;
+            let cap_ok = self
+                .key_cache
+                .lock()
+                .is_ok_and(|cache| cache.can_accept_cap(session, key_cache::CAP_PRIORITY_HINT_V1));
+            if !cap_ok {
+                self.stage_stats.record_decode_failed();
+                anyhow::bail!(
+                    "priority hint prefix rejected: peer has not negotiated CAP_PRIORITY_HINT_V1"
+                );
+            }
+            data.slice(key_cache::PRIORITY_HINT_PREFIX_LEN..)
+        } else {
+            data
+        };
         let decoded: std::result::Result<(GossipMessage, &[u8]), _> =
             postcard::take_from_bytes(&data);
         self.record_stage(PubSubStage::Decode, decode_started);
@@ -8851,22 +8878,27 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             self.stage_stats.record_decode_failed();
         })?;
         let data = if priority_hint.is_some() {
-            let session = session
-                .ok_or_else(|| anyhow!("priority hint prefix requires authenticated session"))?;
+            let session = session.ok_or_else(|| {
+                self.stage_stats.record_decode_failed();
+                anyhow!("priority hint prefix requires authenticated session")
+            })?;
             let cap_ok = self
                 .key_cache
                 .lock()
                 .is_ok_and(|cache| cache.can_accept_cap(session, key_cache::CAP_PRIORITY_HINT_V1));
-            anyhow::ensure!(
-                cap_ok,
-                "priority hint prefix rejected: peer has not negotiated CAP_PRIORITY_HINT_V1"
-            );
+            if !cap_ok {
+                self.stage_stats.record_decode_failed();
+                anyhow::bail!(
+                    "priority hint prefix rejected: peer has not negotiated CAP_PRIORITY_HINT_V1"
+                );
+            }
             let inner = data.slice(key_cache::PRIORITY_HINT_PREFIX_LEN..);
             if !control_batch::is_control_batch(&inner)
                 && key_cache::inspect_header(&inner)
                     .map(|(_, reserved)| reserved)
                     .unwrap_or(false)
             {
+                self.stage_stats.record_decode_failed();
                 return Err(anyhow!(
                     "priority hint prefix must not wrap reserved key-cache control frame"
                 ));
@@ -18446,11 +18478,7 @@ mod tests {
         }])
         .expect("control batch");
 
-        for priority in [
-            TopicPriority::Bulk,
-            TopicPriority::Normal,
-            TopicPriority::Critical,
-        ] {
+        for priority in [TopicPriority::Bulk, TopicPriority::Critical] {
             for (wire, expected_kind, expected_topic, expected_hop_local) in [
                 (&legacy, MessageKind::Eager, topic, false),
                 (&v3_full, MessageKind::Eager, topic, false),
@@ -18470,6 +18498,11 @@ mod tests {
                 );
             }
         }
+
+        // Tag 1 (Normal) is never emitted on the wire and rejected on ingress.
+        let normal_tagged = key_cache::prepend_priority_hint(TopicPriority::Normal, &legacy);
+        assert_eq!(peek_message_kind(&normal_tagged), None);
+        assert_eq!(inspect_message_header(&normal_tagged), None);
 
         // Truncated prefix (marker only, missing tag byte) -> None.
         assert_eq!(peek_message_kind(key_cache::PRIORITY_HINT_MARKER), None);
@@ -42286,7 +42319,7 @@ mod wave1_136_tests {
         assert_eq!(inspected_legacy.priority_hint, None);
         assert!(
             legacy
-                .handle_authenticated_message(s_legacy_to_a, wire_crit_to_b)
+                .handle_authenticated_message(s_legacy_to_a, wire_crit_to_b.clone())
                 .await
                 .is_err(),
             "peer without CAP_PRIORITY_HINT_V1 must reject prefixed frame"
@@ -42312,6 +42345,49 @@ mod wave1_136_tests {
                 .expect("inspect norm")
                 .priority_hint,
             None
+        );
+
+        // #99 Finding 2: recovery_intent_key preserves the msg_id family across
+        // hinted and unhinted wire encodings of the same message.
+        let k_raw = PlumtreePubSub::<RecordingTransport>::recovery_intent_key(
+            critical_topic,
+            b.peer_id,
+            "EAGER",
+            &raw_crit,
+        );
+        let k_hinted = PlumtreePubSub::<RecordingTransport>::recovery_intent_key(
+            critical_topic,
+            b.peer_id,
+            "EAGER",
+            &wire_crit_to_b,
+        );
+        assert_eq!(
+            k_raw.family, k_hinted.family,
+            "priority hint prefix must not change recovery_intent_key family"
+        );
+
+        // #99 Finding 1: PolicyTransport::send_to_peer enforces session pinning
+        // and capability checks on hinted frames (session rotation after encode
+        // rejects the stale hinted frame rather than bypassing guards).
+        let before_send = a_tr.sent_frames().len();
+        a.transport
+            .send_to_peer(b.peer_id, GossipStreamType::PubSub, wire_crit_to_b.clone())
+            .await
+            .expect("hinted v3 frame passes PolicyTransport on matching session");
+        assert_eq!(a_tr.sent_frames().len(), before_send + 1);
+        assert!(
+            a.key_cache_stats().full_out_frames >= 1,
+            "PolicyTransport must record outbound key-cache stats for hinted v3 frames"
+        );
+
+        // Rotate B's session to generation 2 (unnegotiated): send_to_peer must reject!
+        a_tr.set_session(b.peer_id, 2);
+        assert!(
+            a.transport
+                .send_to_peer(b.peer_id, GossipStreamType::PubSub, wire_crit_to_b)
+                .await
+                .is_err(),
+            "stale hinted frame must be rejected after session rotation"
         );
     }
 }

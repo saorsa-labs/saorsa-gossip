@@ -347,6 +347,14 @@ pub enum MembershipEvent {
         /// New SWIM state.
         current: PeerState,
     },
+    /// A peer was removed from SWIM tracking (e.g. disconnected during degree
+    /// maintenance or explicitly removed via [`SwimDetector::remove_peer`]).
+    SwimPeerRemoved {
+        /// Peer removed from SWIM tracking.
+        peer: PeerId,
+        /// Last SWIM state recorded for `peer` prior to removal.
+        previous: PeerState,
+    },
 }
 
 /// Membership management trait
@@ -558,7 +566,12 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
     /// Remove a peer from tracking
     pub async fn remove_peer(&self, peer: &PeerId) {
         let mut states = self.states.write().await;
-        states.remove(peer);
+        if let Some(entry) = states.remove(peer) {
+            let _ = self.events.send(MembershipEvent::SwimPeerRemoved {
+                peer: *peer,
+                previous: entry.state,
+            });
+        }
     }
 
     /// Get the probe period
@@ -2250,7 +2263,16 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                 // Also clear disconnected SWIM-only peers (for example, peers
                 // learned through indirect ACKs). Otherwise they remain probe
                 // targets after removal from the active view.
-                states.retain(|peer, _| connected.contains(peer));
+                states.retain(|peer, entry| {
+                    if connected.contains(peer) {
+                        return true;
+                    }
+                    let _ = events.send(MembershipEvent::SwimPeerRemoved {
+                        peer: *peer,
+                        previous: entry.state,
+                    });
+                    false
+                });
                 pending.retain(|peer, _| connected.contains(peer));
                 indirect.retain(|(target, requester), _| {
                     connected.contains(target) && connected.contains(requester)

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
@@ -435,6 +435,17 @@ impl GossipRuntime {
     /// Membership, PubSub (with authenticated session provenance), and Bulk
     /// frames to their registered handlers (issue #20).
     ///
+    /// Bulk handler invocations run on bounded background tasks (up to 16
+    /// concurrent handlers) so slow bulk processing never blocks Membership
+    /// / SWIM ACKs, PubSub dispatch, or runtime shutdown.
+    ///
+    /// Note: this loop owns `self.transport.receive_message_with_session()`.
+    /// Callers using [`Self::start`] should not concurrently call blocking
+    /// receive-polling helpers on `self.coordinator` (such as
+    /// `request_address_reflection` or `collect_coordinator_responses`) on the
+    /// same transport, as both would compete for the same receive queue; run
+    /// startup address reflection before calling `start()`.
+    ///
     /// Returns an error if a receive loop is already running for this runtime;
     /// shut down the existing [`GossipRuntimeHandle`] before restarting.
     pub fn start(&self) -> Result<GossipRuntimeHandle> {
@@ -446,15 +457,19 @@ impl GossipRuntime {
             anyhow::bail!("GossipRuntime receive loop is already running");
         }
 
+        // Construct the guard BEFORE `tokio::spawn` and move it into the future
+        // so the running flag is guaranteed to reset even if the handle is
+        // dropped before the task is ever polled or if `tokio::spawn` panics.
+        let running_guard = RunningFlagGuard(Arc::clone(&self.receive_loop_running));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let transport = Arc::clone(&self.transport);
         let membership = Arc::clone(&self.membership_concrete);
         let pubsub = Arc::clone(&self.pubsub_concrete);
         let bulk_handler = Arc::clone(&self.bulk_handler);
-        let running_flag = Arc::clone(&self.receive_loop_running);
+        let bulk_permits = Arc::new(Semaphore::new(16));
 
         let task = tokio::spawn(async move {
-            let _running_guard = RunningFlagGuard(running_flag);
+            let _running_guard = running_guard;
             loop {
                 let received = tokio::select! {
                     biased;
@@ -507,26 +522,45 @@ impl GossipRuntime {
                     GossipStreamType::Bulk => {
                         let handler = bulk_handler.read().await.clone();
                         if let Some(handler) = handler {
-                            let ant_peer = AntPeerId(peer.to_bytes());
-                            match handler.handle_bulk(ant_peer, data).await {
-                                Ok(Some(reply)) => {
-                                    if let Err(err) = transport
-                                        .send_to_peer(peer, GossipStreamType::Bulk, reply)
-                                        .await
-                                    {
-                                        warn!(
-                                            peer = %peer,
-                                            error = %err,
-                                            "GossipRuntime failed to send bulk handler reply"
-                                        );
-                                    }
+                            match Arc::clone(&bulk_permits).try_acquire_owned() {
+                                Ok(permit) => {
+                                    let transport = Arc::clone(&transport);
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let ant_peer = AntPeerId(peer.to_bytes());
+                                        match handler.handle_bulk(ant_peer, data).await {
+                                            Ok(Some(reply)) => {
+                                                if let Err(err) = transport
+                                                    .send_to_peer(
+                                                        peer,
+                                                        GossipStreamType::Bulk,
+                                                        reply,
+                                                    )
+                                                    .await
+                                                {
+                                                    warn!(
+                                                        peer = %peer,
+                                                        error = %err,
+                                                        "GossipRuntime failed to send bulk handler reply"
+                                                    );
+                                                }
+                                            }
+                                            Ok(None) => {}
+                                            Err(err) => {
+                                                warn!(
+                                                    peer = %peer,
+                                                    error = %err,
+                                                    "GossipRuntime bulk handler returned error"
+                                                );
+                                            }
+                                        }
+                                    });
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
+                                Err(_) => {
                                     warn!(
                                         peer = %peer,
-                                        error = %err,
-                                        "GossipRuntime bulk handler returned error"
+                                        len = data.len(),
+                                        "GossipRuntime dropped Bulk frame: concurrent bulk handler limit reached"
                                     );
                                 }
                             }
@@ -943,5 +977,35 @@ mod tests {
         h2.shutdown().await;
         let h1_again = r1.start().expect("restart after shutdown succeeds");
         h1_again.shutdown().await;
+
+        // Dropping handle immediately (even before first poll) releases running flag.
+        let h_drop = r1.start().expect("start before drop");
+        drop(h_drop);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let h_after_drop = r1.start().expect("restart after drop succeeds");
+        h_after_drop.shutdown().await;
+
+        // SwimPeerRemoved event is emitted when a tracked peer is removed from SWIM.
+        let mut evs = r1.subscribe_membership_events();
+        let tracked = PeerId::new([0x77; 32]);
+        r1.membership_concrete.swim_arc().mark_alive(tracked).await;
+        r1.membership_concrete
+            .swim_arc()
+            .remove_peer(&tracked)
+            .await;
+        let mut saw_removed = false;
+        while let Ok(ev) = evs.try_recv() {
+            if matches!(
+                ev,
+                MembershipEvent::SwimPeerRemoved {
+                    peer,
+                    previous: saorsa_gossip_membership::PeerState::Alive
+                } if peer == tracked
+            ) {
+                saw_removed = true;
+            }
+        }
+        assert!(saw_removed, "expected SwimPeerRemoved event");
     }
 }

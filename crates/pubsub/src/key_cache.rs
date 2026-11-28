@@ -17,12 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const WIRE_MARKER: &[u8; 6] = b"\xffSGKC\x03";
-/// Issue #99: 6-byte hop-local wire prefix carrying a 1-byte [`TopicPriority`]
-/// pre-classification hint ahead of a signed/v3 PubSub frame or Wave 2
-/// unsigned control batch. Negotiated per session via [`CAP_PRIORITY_HINT_V1`].
-/// `0xff` cannot collide with legacy `MessageHeader` versions (`1..=3`), and
-/// the ASCII tag `SGPH\x01` is disjoint from `WIRE_MARKER` (`SGKC\x03`) and
-/// `CONTROL_BATCH_MARKER` (`SGCB\x01`).
+/// Issue #99: 6-byte magic marker for the 7-byte hop-local priority hint prefix
+/// (`PRIORITY_HINT_MARKER` + 1-byte [`saorsa_gossip_types::TopicPriority`] tag)
+/// placed ahead of a signed/v3 PubSub frame or Wave 2 unsigned control batch.
+/// Negotiated per session via [`CAP_PRIORITY_HINT_V1`]. `0xff` cannot collide
+/// with legacy `MessageHeader` versions (`1..=3`), and `SGPH\x01` is disjoint
+/// from `WIRE_MARKER` (`SGKC\x03`) and `CONTROL_BATCH_MARKER` (`SGCB\x01`).
 pub(crate) const PRIORITY_HINT_MARKER: &[u8; 6] = b"\xffSGPH\x01";
 pub(crate) const PRIORITY_HINT_PREFIX_LEN: usize = PRIORITY_HINT_MARKER.len() + 1;
 pub(crate) const CONTROL_DOMAIN: &str = "saorsa-gossip/key-cache-control/v1";
@@ -96,9 +96,8 @@ pub(crate) fn strip_priority_hint(
         .ok_or_else(|| anyhow!("truncated priority hint prefix"))?;
     let priority = match tag {
         0 => saorsa_gossip_types::TopicPriority::Bulk,
-        1 => saorsa_gossip_types::TopicPriority::Normal,
         2 => saorsa_gossip_types::TopicPriority::Critical,
-        _ => return Err(anyhow!("unknown priority hint tag {tag}")),
+        _ => return Err(anyhow!("invalid priority hint tag {tag}")),
     };
     ensure!(
         !inner.starts_with(PRIORITY_HINT_MARKER),

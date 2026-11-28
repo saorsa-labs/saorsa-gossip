@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Hop-local priority hint wire capability (`CAP_PRIORITY_HINT_V1`, #99, #150).**
-  Adds capability bit `CAP_PRIORITY_HINT_V1 = 1 << 4` in `saorsa-gossip-types`
-  with a 7-byte hop-local prefix (`b"\xffSGPH\x01"` + tag `0 = Bulk`, `2 = Critical`;
+  Adds capability bit `CAP_PRIORITY_HINT_V1 = 1 << 4` in `saorsa-gossip-pubsub`
+  (crate-internal wire capability negotiated via `CapsAdvert`) with a 7-byte
+  hop-local prefix (`b"\xffSGPH\x01"` + tag `0 = Bulk`, `2 = Critical`;
   `Normal` stays unprefixed for 0 B steady-state overhead, and tag `1` is rejected
   on ingress). Strips the prefix at the `PolicyTransport::send_to_peer` choke
   point and on ingress in `peek_message_kind`, `inspect_message_header`,
@@ -22,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (unauthenticated hint until message verification) so downstream transports
   can prioritize critical control traffic under ingress pressure.
 - **Public `GossipRuntime` bulk, lifecycle, PubSub-control, and membership-event APIs (#20, #150).**
-  - Adds `GossipRuntime::set_bulk_handler`, `clear_bulk_handler`, and `send_bulk`.
+  - Adds `GossipRuntime::set_bulk_handler`, `clear_bulk_handler`, and `send_bulk`
+    (with re-exported `BulkHandler`).
   - Adds `GossipRuntime::start() -> Result<GossipRuntimeHandle>` with pre-spawn
     `RunningFlagGuard`, bounded `Semaphore(16)` bulk handler concurrency, and
     authenticated PubSub dispatch.
@@ -31,7 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `impl PubSub for Arc<T>` and `impl Membership for Arc<T>`).
   - Adds a unified `MembershipEvent` broadcast stream (`ActivePeerAdded`,
     `ActivePeerRemoved`, `PassivePeerAdded`, `PassivePeerRemoved`,
-    `SwimStateChanged`, `SwimPeerRemoved`) across HyParView and SWIM.
+    `SwimStateChanged`, `SwimPeerRemoved`) across HyParView and SWIM via
+    `GossipRuntime::subscribe_membership_events()`,
+    `HyParViewMembership::subscribe_events()`, `SwimDetector::subscribe_events()`,
+    and defaulted `Membership::subscribe_events()`.
 
 ### Changed
 
@@ -49,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Gate content-bound partition clear on successful handoffs and count unsigned deferred IWANTs (#147, #148).**
 - **Upgrade `lru` to `0.18.2+` for `RUSTSEC-2026-0253` (#126, #149).**
 
 ## [0.6.1] - 2026-11-25

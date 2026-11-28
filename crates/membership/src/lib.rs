@@ -323,6 +323,40 @@ pub enum MembershipProtocolMessage {
     Swim(SwimMessage),
 }
 
+/// Default channel capacity for [`MembershipEvent`] broadcast streams.
+const MEMBERSHIP_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Typed event emitted whenever HyParView view membership or SWIM liveness
+/// state changes (issue #20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipEvent {
+    /// A peer was added to the HyParView active view.
+    ActivePeerAdded(PeerId),
+    /// A peer was removed from the HyParView active view.
+    ActivePeerRemoved(PeerId),
+    /// A peer was added to the HyParView passive view.
+    PassivePeerAdded(PeerId),
+    /// A peer was removed from the HyParView passive view.
+    PassivePeerRemoved(PeerId),
+    /// A peer's SWIM failure-detection state changed.
+    SwimStateChanged {
+        /// Peer whose state transitioned.
+        peer: PeerId,
+        /// Previous state before the transition (`None` when newly tracked).
+        previous: Option<PeerState>,
+        /// New SWIM state.
+        current: PeerState,
+    },
+    /// A peer was removed from SWIM tracking (e.g. disconnected during degree
+    /// maintenance or explicitly removed via [`SwimDetector::remove_peer`]).
+    SwimPeerRemoved {
+        /// Peer removed from SWIM tracking.
+        peer: PeerId,
+        /// Last SWIM state recorded for `peer` prior to removal.
+        previous: PeerState,
+    },
+}
+
 /// Membership management trait
 #[async_trait::async_trait]
 pub trait Membership: Send + Sync {
@@ -343,6 +377,12 @@ pub trait Membership: Send + Sync {
 
     /// Promote a peer from passive to active view
     async fn promote(&self, peer: PeerId) -> Result<()>;
+
+    /// Subscribe to typed HyParView / SWIM membership transition events when
+    /// supported by the implementation (issue #20).
+    fn subscribe_events(&self) -> Option<tokio::sync::broadcast::Receiver<MembershipEvent>> {
+        None
+    }
 }
 
 /// Peer state for SWIM failure detection
@@ -381,6 +421,8 @@ pub struct SwimDetector<T: GossipTransport + 'static> {
     probe_fanout: usize,
     /// Transport layer for sending probes
     transport: Arc<T>,
+    /// Broadcast channel for SWIM state transitions (optionally shared with HyParView).
+    events: tokio::sync::broadcast::Sender<MembershipEvent>,
 }
 
 impl<T: GossipTransport + 'static> SwimDetector<T> {
@@ -392,6 +434,25 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
         probe_fanout: usize,
         transport: Arc<T>,
     ) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(MEMBERSHIP_EVENT_CHANNEL_CAPACITY);
+        Self::new_with_events(
+            self_peer_id,
+            probe_period,
+            suspect_timeout,
+            probe_fanout,
+            transport,
+            events,
+        )
+    }
+
+    fn new_with_events(
+        self_peer_id: PeerId,
+        probe_period: u64,
+        suspect_timeout: u64,
+        probe_fanout: usize,
+        transport: Arc<T>,
+        events: tokio::sync::broadcast::Sender<MembershipEvent>,
+    ) -> Self {
         let detector = Self {
             self_peer_id,
             states: Arc::new(RwLock::new(HashMap::new())),
@@ -401,6 +462,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
             suspect_timeout,
             probe_fanout,
             transport,
+            events,
         };
 
         // Start background probing task
@@ -411,21 +473,39 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
         detector
     }
 
+    /// Subscribe to SWIM state transition events (`MembershipEvent::SwimStateChanged`).
+    #[must_use]
+    pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<MembershipEvent> {
+        self.events.subscribe()
+    }
+
     /// Mark a peer as alive
     pub async fn mark_alive(&self, peer: PeerId) {
         let mut states = self.states.write().await;
-        Self::set_alive(&mut states, peer);
+        Self::set_alive(&mut states, peer, &self.events);
     }
 
     /// Mark `peer` alive in a state table that the caller has locked.
-    fn set_alive(states: &mut HashMap<PeerId, SwimPeerEntry>, peer: PeerId) {
-        states.insert(
+    fn set_alive(
+        states: &mut HashMap<PeerId, SwimPeerEntry>,
+        peer: PeerId,
+        events: &tokio::sync::broadcast::Sender<MembershipEvent>,
+    ) {
+        let previous = states.insert(
             peer,
             SwimPeerEntry {
                 state: PeerState::Alive,
                 last_update: Instant::now(),
             },
         );
+        let prev_state = previous.map(|entry| entry.state);
+        if prev_state != Some(PeerState::Alive) {
+            let _ = events.send(MembershipEvent::SwimStateChanged {
+                peer,
+                previous: prev_state,
+                current: PeerState::Alive,
+            });
+        }
         trace!(peer_id = %peer, "SWIM: Marked peer as alive");
     }
 
@@ -436,6 +516,11 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
             if entry.state == PeerState::Alive {
                 entry.state = PeerState::Suspect;
                 entry.last_update = Instant::now();
+                let _ = self.events.send(MembershipEvent::SwimStateChanged {
+                    peer,
+                    previous: Some(PeerState::Alive),
+                    current: PeerState::Suspect,
+                });
                 debug!(peer_id = %peer, "SWIM: Marked peer as suspect");
             }
         }
@@ -444,13 +529,21 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
     /// Mark a peer as dead
     pub async fn mark_dead(&self, peer: PeerId) {
         let mut states = self.states.write().await;
-        states.insert(
+        let previous = states.insert(
             peer,
             SwimPeerEntry {
                 state: PeerState::Dead,
                 last_update: Instant::now(),
             },
         );
+        let prev_state = previous.map(|entry| entry.state);
+        if prev_state != Some(PeerState::Dead) {
+            let _ = self.events.send(MembershipEvent::SwimStateChanged {
+                peer,
+                previous: prev_state,
+                current: PeerState::Dead,
+            });
+        }
         warn!(peer_id = %LogPeerId::from(peer), "SWIM: Marked peer as dead");
     }
 
@@ -473,7 +566,12 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
     /// Remove a peer from tracking
     pub async fn remove_peer(&self, peer: &PeerId) {
         let mut states = self.states.write().await;
-        states.remove(peer);
+        if let Some(entry) = states.remove(peer) {
+            let _ = self.events.send(MembershipEvent::SwimPeerRemoved {
+                peer: *peer,
+                previous: entry.state,
+            });
+        }
     }
 
     /// Get the probe period
@@ -718,6 +816,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
         let states = self.states.clone();
         let self_peer_id = self.self_peer_id;
         let transport = self.transport.clone();
+        let events = self.events.clone();
 
         tokio::spawn(async move {
             // Delay first tick by SWIM_ACK_TIMEOUT_MS so the timeout scan
@@ -768,6 +867,11 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
                             if entry.state == PeerState::Alive {
                                 entry.state = PeerState::Suspect;
                                 entry.last_update = now;
+                                let _ = events.send(MembershipEvent::SwimStateChanged {
+                                    peer,
+                                    previous: Some(PeerState::Alive),
+                                    current: PeerState::Suspect,
+                                });
                             }
                         }
                     }
@@ -917,6 +1021,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
     fn spawn_suspect_timeout_task(&self) {
         let states = self.states.clone();
         let suspect_timeout = self.suspect_timeout;
+        let events = self.events.clone();
 
         tokio::spawn(async move {
             // Delay first tick by 1 s so the suspect-timeout scan does not
@@ -950,6 +1055,11 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
                             last_update: now,
                         },
                     );
+                    let _ = events.send(MembershipEvent::SwimStateChanged {
+                        peer,
+                        previous: Some(PeerState::Suspect),
+                        current: PeerState::Dead,
+                    });
                     warn!(peer_id = %LogPeerId::from(peer), "SWIM: Suspect timeout → marked dead");
                 }
             }
@@ -1098,6 +1208,8 @@ pub struct HyParViewMembership<T: GossipTransport + 'static> {
     /// Serializes the local commits of `add_active` / `join_send`. Only
     /// commits take it; no reader of the views or of SWIM waits for it.
     commit_gate: tokio::sync::Mutex<()>,
+    /// Unified broadcast stream for HyParView view and SWIM liveness transitions.
+    events: tokio::sync::broadcast::Sender<MembershipEvent>,
 }
 
 /// Busy rounds after which [`HyParViewMembership::commit_active`] stops
@@ -1121,22 +1233,25 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
     /// The transport must report live peers via [`GossipTransport::connected_peer_ids`];
     /// an empty report means no live connections, including after a total outage.
     pub fn new(local_peer_id: PeerId, config: MembershipConfig, transport: Arc<T>) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(MEMBERSHIP_EVENT_CHANNEL_CAPACITY);
         let membership = Self {
             local_peer_id,
             active: Arc::new(RwLock::new(HashSet::new())),
             passive: Arc::new(RwLock::new(HashSet::new())),
             peer_addrs: Arc::new(RwLock::new(HashMap::new())),
-            swim: Arc::new(SwimDetector::new(
+            swim: Arc::new(SwimDetector::new_with_events(
                 local_peer_id,
                 SWIM_PROBE_INTERVAL_SECS,
                 SWIM_SUSPECT_TIMEOUT_SECS,
                 SWIM_PROBE_FANOUT,
                 transport.clone(),
+                events.clone(),
             )),
             config,
             seen_peers: Arc::new(RwLock::new(HashMap::new())),
             transport,
             commit_gate: tokio::sync::Mutex::new(()),
+            events,
         };
 
         // Start background shuffle task
@@ -1144,6 +1259,12 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
         membership.spawn_degree_maintenance_task();
 
         membership
+    }
+
+    /// Subscribe to typed HyParView view and SWIM state transition events (issue #20).
+    #[must_use]
+    pub fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<MembershipEvent> {
+        self.events.subscribe()
     }
 
     /// Create with explicit degree parameters (convenience for existing callers).
@@ -1251,8 +1372,8 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
         drop(active);
 
         let mut passive = self.passive.write().await;
-        if passive.len() < self.config.max_passive_degree {
-            passive.insert(peer);
+        if passive.len() < self.config.max_passive_degree && passive.insert(peer) {
+            let _ = self.events.send(MembershipEvent::PassivePeerAdded(peer));
             trace!(peer_id = %peer, "Added to passive view");
         }
     }
@@ -1505,16 +1626,24 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
         peer: PeerId,
     ) {
         if let Some(to_demote) = to_demote {
-            active.remove(&to_demote);
+            if active.remove(&to_demote) {
+                let _ = self
+                    .events
+                    .send(MembershipEvent::ActivePeerRemoved(to_demote));
+            }
             if let Some(passive) = passive {
-                if passive.len() < self.config.max_passive_degree {
-                    passive.insert(to_demote);
+                if passive.len() < self.config.max_passive_degree && passive.insert(to_demote) {
+                    let _ = self
+                        .events
+                        .send(MembershipEvent::PassivePeerAdded(to_demote));
                     debug!(peer_id = %to_demote, "Demoted to passive (active view full)");
                 }
             }
         }
-        active.insert(peer);
-        SwimDetector::<T>::set_alive(states, peer);
+        if active.insert(peer) {
+            let _ = self.events.send(MembershipEvent::ActivePeerAdded(peer));
+        }
+        SwimDetector::<T>::set_alive(states, peer, &self.events);
         debug!(peer_id = %peer, "Added to active view");
     }
 
@@ -1906,6 +2035,7 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                 let mut active = self.active.write().await;
                 if active.remove(&sender) {
                     drop(active);
+                    let _ = self.events.send(MembershipEvent::ActivePeerRemoved(sender));
                     self.add_to_passive(sender).await;
                 }
             }
@@ -2044,6 +2174,7 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
         let transport = self.transport.clone();
         let swim = self.swim.clone();
         let local_peer_id = self.local_peer_id;
+        let events = self.events.clone();
 
         tokio::spawn(async move {
             let period = Duration::from_secs(10);
@@ -2122,8 +2253,9 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                     if connected.contains(peer) {
                         return true;
                     }
-                    if *peer != local_peer_id {
-                        passive_guard.insert(*peer);
+                    let _ = events.send(MembershipEvent::ActivePeerRemoved(*peer));
+                    if *peer != local_peer_id && passive_guard.insert(*peer) {
+                        let _ = events.send(MembershipEvent::PassivePeerAdded(*peer));
                     }
                     debug!(peer_id = %peer, "Degree maintenance: disconnected peer moved to passive");
                     false
@@ -2131,12 +2263,27 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                 // Also clear disconnected SWIM-only peers (for example, peers
                 // learned through indirect ACKs). Otherwise they remain probe
                 // targets after removal from the active view.
-                states.retain(|peer, _| connected.contains(peer));
+                states.retain(|peer, entry| {
+                    if connected.contains(peer) {
+                        return true;
+                    }
+                    let _ = events.send(MembershipEvent::SwimPeerRemoved {
+                        peer: *peer,
+                        previous: entry.state,
+                    });
+                    false
+                });
                 pending.retain(|peer, _| connected.contains(peer));
                 indirect.retain(|(target, requester), _| {
                     connected.contains(target) && connected.contains(requester)
                 });
-                passive_guard.retain(|peer| *peer != local_peer_id && !active_guard.contains(peer));
+                passive_guard.retain(|peer| {
+                    let keep = *peer != local_peer_id && !active_guard.contains(peer);
+                    if !keep {
+                        let _ = events.send(MembershipEvent::PassivePeerRemoved(*peer));
+                    }
+                    keep
+                });
 
                 let active_count = active_guard.len();
 
@@ -2152,9 +2299,13 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                         .collect();
 
                     for peer in peers {
-                        passive_guard.remove(&peer);
-                        active_guard.insert(peer);
-                        SwimDetector::<T>::set_alive(&mut states, peer);
+                        if passive_guard.remove(&peer) {
+                            let _ = events.send(MembershipEvent::PassivePeerRemoved(peer));
+                        }
+                        if active_guard.insert(peer) {
+                            let _ = events.send(MembershipEvent::ActivePeerAdded(peer));
+                        }
+                        SwimDetector::<T>::set_alive(&mut states, peer, &events);
                         debug!(peer_id = %peer, "Degree maintenance: promoted to active");
                     }
                 }
@@ -2165,9 +2316,11 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                     let peers: Vec<PeerId> = active_guard.iter().take(to_demote).copied().collect();
 
                     for peer in peers {
-                        active_guard.remove(&peer);
-                        if passive_guard.len() < smoothed_passive {
-                            passive_guard.insert(peer);
+                        if active_guard.remove(&peer) {
+                            let _ = events.send(MembershipEvent::ActivePeerRemoved(peer));
+                        }
+                        if passive_guard.len() < smoothed_passive && passive_guard.insert(peer) {
+                            let _ = events.send(MembershipEvent::PassivePeerAdded(peer));
                             debug!(peer_id = %peer, "Degree maintenance: demoted to passive");
                         }
                     }
@@ -2181,7 +2334,9 @@ impl<T: GossipTransport + 'static> HyParViewMembership<T> {
                         passive_guard.iter().take(to_remove).copied().collect();
 
                     for peer in peers {
-                        passive_guard.remove(&peer);
+                        if passive_guard.remove(&peer) {
+                            let _ = events.send(MembershipEvent::PassivePeerRemoved(peer));
+                        }
                         trace!(peer_id = %peer, "Degree maintenance: removed from passive");
                     }
                 }
@@ -2280,6 +2435,7 @@ impl<T: GossipTransport + 'static> Membership for HyParViewMembership<T> {
         drop(active);
 
         if removed {
+            let _ = self.events.send(MembershipEvent::ActivePeerRemoved(peer));
             self.swim.mark_dead(peer).await;
             debug!(peer_id = %peer, "Removed from active view");
         }
@@ -2293,11 +2449,47 @@ impl<T: GossipTransport + 'static> Membership for HyParViewMembership<T> {
         drop(passive); // Release lock before calling add_active
 
         if was_passive {
+            let _ = self.events.send(MembershipEvent::PassivePeerRemoved(peer));
             self.add_active(peer).await?;
             debug!(peer_id = %peer, "Promoted from passive to active");
         }
 
         Ok(())
+    }
+
+    fn subscribe_events(&self) -> Option<tokio::sync::broadcast::Receiver<MembershipEvent>> {
+        Some(HyParViewMembership::subscribe_events(self))
+    }
+}
+
+#[async_trait::async_trait]
+impl<M: Membership + ?Sized> Membership for Arc<M> {
+    async fn join(&self, seeds: Vec<String>) -> Result<()> {
+        (**self).join(seeds).await
+    }
+
+    fn active_view(&self) -> Vec<PeerId> {
+        (**self).active_view()
+    }
+
+    fn passive_view(&self) -> Vec<PeerId> {
+        (**self).passive_view()
+    }
+
+    async fn add_active(&self, peer: PeerId) -> Result<()> {
+        (**self).add_active(peer).await
+    }
+
+    async fn remove_active(&self, peer: PeerId) -> Result<()> {
+        (**self).remove_active(peer).await
+    }
+
+    async fn promote(&self, peer: PeerId) -> Result<()> {
+        (**self).promote(peer).await
+    }
+
+    fn subscribe_events(&self) -> Option<tokio::sync::broadcast::Receiver<MembershipEvent>> {
+        (**self).subscribe_events()
     }
 }
 

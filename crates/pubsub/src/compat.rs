@@ -1038,10 +1038,10 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         &self,
         peer: PeerId,
         bytes: &Bytes,
-        _priority: TopicPriority,
-        encoded: &mut HashMap<([u8; 32], bool), Bytes>,
+        priority: TopicPriority,
+        encoded: &mut HashMap<([u8; 32], bool, Option<TopicPriority>), Bytes>,
     ) -> Bytes {
-        if crate::key_cache::is_v3(bytes) || crate::control_batch::is_control_batch(bytes) {
+        if crate::key_cache::has_priority_hint(bytes) {
             return bytes.clone();
         }
         let Some(cache) = &self.key_cache else {
@@ -1050,14 +1050,42 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         let Some(session) = self.authenticated_session(peer) else {
             return bytes.clone();
         };
-        let supported = match cache.lock() {
+        let (supported_v3, priority_hint) = match cache.lock() {
             Ok(mut state) => {
                 state.observe_session(session, Instant::now());
-                state.supports_v3(session)
+                let v3 = state.supports_v3(session);
+                // Issue #99: emit the 7-byte hop-local priority hint only for
+                // non-default priorities (`Critical` / `Bulk`). Unregistered
+                // topics already default to `Normal`, keeping zero overhead on
+                // the steady-state `Normal` path.
+                let hint = (priority != TopicPriority::Normal
+                    && state.supports_cap(session, crate::key_cache::CAP_PRIORITY_HINT_V1))
+                .then_some(priority);
+                (v3, hint)
             }
-            Err(_) => false,
+            Err(_) => (false, None),
         };
-        if !supported {
+        if crate::key_cache::is_v3(bytes) || crate::control_batch::is_control_batch(bytes) {
+            if let Some(hint) = priority_hint {
+                let is_reserved = crate::key_cache::inspect_header(bytes)
+                    .map(|(_, reserved)| reserved)
+                    .unwrap_or(false);
+                if !is_reserved {
+                    return crate::key_cache::prepend_priority_hint(hint, bytes);
+                }
+            }
+            return bytes.clone();
+        }
+        if !supported_v3 {
+            if let Some(hint) = priority_hint {
+                let is_reserved =
+                    postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(bytes)
+                        .map(|(header, _)| header.topic == crate::key_cache::control_topic())
+                        .unwrap_or(false);
+                if !is_reserved {
+                    return crate::key_cache::prepend_priority_hint(hint, bytes);
+                }
+            }
             return bytes.clone();
         }
         let prepared = match self.migration.prepare_key_cache_egress(
@@ -1084,11 +1112,19 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         let reference = cache
             .lock()
             .is_ok_and(|mut state| state.supports_ref(session, signer));
-        let cache_key = (*blake3::hash(&prepared).as_bytes(), reference);
+        let cache_key = (
+            *blake3::hash(&prepared).as_bytes(),
+            reference,
+            priority_hint,
+        );
         if let Some(wire) = encoded.get(&cache_key) {
             return wire.clone();
         }
-        let wire = crate::key_cache::encode(&message, reference).unwrap_or(prepared);
+        let encoded_inner = crate::key_cache::encode(&message, reference).unwrap_or(prepared);
+        let wire = match priority_hint {
+            Some(hint) => crate::key_cache::prepend_priority_hint(hint, &encoded_inner),
+            None => encoded_inner,
+        };
         encoded.insert(cache_key, wire.clone());
         wire
     }

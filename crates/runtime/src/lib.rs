@@ -29,7 +29,8 @@ mod runtime;
 pub use context::GossipContext;
 pub use coordinator::CoordinatorClient;
 pub use rendezvous::RendezvousClient;
-pub use runtime::{GossipRuntime, GossipRuntimeBuilder, GossipRuntimeConfig};
+pub use runtime::{GossipRuntime, GossipRuntimeBuilder, GossipRuntimeConfig, GossipRuntimeHandle};
 
-// Re-export commonly used transport types for convenience
-pub use saorsa_gossip_transport::UdpTransportAdapterConfig;
+// Re-export commonly used transport and membership types for convenience
+pub use saorsa_gossip_membership::MembershipEvent;
+pub use saorsa_gossip_transport::{BulkHandler, UdpTransportAdapterConfig};

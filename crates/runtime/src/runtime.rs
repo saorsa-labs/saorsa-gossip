@@ -1,17 +1,28 @@
 use crate::{CoordinatorClient, RendezvousClient};
 use anyhow::Result;
+use bytes::Bytes;
 use saorsa_gossip_groups::GroupContext;
 use saorsa_gossip_identity::MlDsaKeyPair;
-use saorsa_gossip_membership::{HyParViewMembership, Membership, MembershipConfig};
+use saorsa_gossip_membership::{
+    HyParViewMembership, Membership, MembershipConfig, MembershipEvent,
+};
 use saorsa_gossip_presence::PresenceManager;
+use saorsa_gossip_pubsub::admission::AdmissionControl;
+use saorsa_gossip_pubsub::peer_scoring::PeerScoring;
 use saorsa_gossip_pubsub::{PlumtreePubSub, PubSub, PubSubCacheConfig};
-use saorsa_gossip_transport::{GossipTransport, UdpTransportAdapter, UdpTransportAdapterConfig};
+use saorsa_gossip_transport::{
+    AntPeerId, BulkHandler, GossipStreamType, GossipTransport, UdpTransportAdapter,
+    UdpTransportAdapterConfig,
+};
 use saorsa_gossip_types::PeerHealthOracle;
 use saorsa_gossip_types::{PeerId, TopicId};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{debug, trace, warn};
 
 /// Default bind address for the runtime (0.0.0.0:0 - bind to all interfaces, OS-assigned port)
 const DEFAULT_BIND_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
@@ -193,12 +204,15 @@ impl GossipRuntimeBuilder {
             "GossipRuntime peer-id must match transport peer-id at this point"
         );
 
-        let membership_impl =
-            HyParViewMembership::new(peer_id, MembershipConfig::default(), transport.clone());
+        let membership_concrete = Arc::new(HyParViewMembership::new(
+            peer_id,
+            MembershipConfig::default(),
+            transport.clone(),
+        ));
         let membership: Arc<RwLock<Box<dyn Membership>>> =
-            Arc::new(RwLock::new(Box::new(membership_impl)));
+            Arc::new(RwLock::new(Box::new(Arc::clone(&membership_concrete))));
 
-        let pubsub_impl = {
+        let pubsub_concrete = Arc::new({
             let base = PlumtreePubSub::new_with_cache_config(
                 peer_id,
                 transport.clone(),
@@ -210,8 +224,9 @@ impl GossipRuntimeBuilder {
             } else {
                 base
             }
-        };
-        let pubsub: Arc<RwLock<Box<dyn PubSub>>> = Arc::new(RwLock::new(Box::new(pubsub_impl)));
+        });
+        let pubsub: Arc<RwLock<Box<dyn PubSub>>> =
+            Arc::new(RwLock::new(Box::new(Arc::clone(&pubsub_concrete))));
 
         let groups = Arc::new(RwLock::new(HashMap::<String, GroupContext>::new()));
         let groups_by_topic = Arc::new(RwLock::new(HashMap::<TopicId, GroupContext>::new()));
@@ -251,7 +266,61 @@ impl GossipRuntimeBuilder {
             groups_by_topic,
             coordinator,
             rendezvous,
+            membership_concrete,
+            pubsub_concrete,
+            bulk_handler: Arc::new(RwLock::new(None)),
+            receive_loop_running: Arc::new(AtomicBool::new(false)),
         })
+    }
+}
+
+/// Handle to a running [`GossipRuntime`] receive loop started via
+/// [`GossipRuntime::start`].
+///
+/// Dropping this handle cancels the background receive task cleanly. Callers
+/// that want to await task completion should call [`Self::shutdown`].
+pub struct GossipRuntimeHandle {
+    shutdown_tx: watch::Sender<bool>,
+    running: Arc<AtomicBool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl GossipRuntimeHandle {
+    /// Returns `true` while the background receive loop is still active.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Signal the background receive loop to stop without awaiting completion.
+    pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signal shutdown and wait for the background receive loop task to exit.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for GossipRuntimeHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Guard that clears [`GossipRuntime::receive_loop_running`] on exit or abort.
+struct RunningFlagGuard(Arc<AtomicBool>);
+
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -277,6 +346,14 @@ pub struct GossipRuntime {
     pub coordinator: Arc<CoordinatorClient>,
     /// Rendezvous client interface.
     pub rendezvous: Arc<RendezvousClient>,
+    /// Concrete HyParView membership handle sharing state with `membership`.
+    membership_concrete: Arc<HyParViewMembership<UdpTransportAdapter>>,
+    /// Concrete PlumTree PubSub handle sharing state with `pubsub`.
+    pubsub_concrete: Arc<PlumtreePubSub<UdpTransportAdapter>>,
+    /// Optional bulk-frame handler dispatched by [`Self::start`].
+    bulk_handler: Arc<RwLock<Option<Arc<dyn BulkHandler>>>>,
+    /// Prevents starting duplicate competing receive loops on one runtime.
+    receive_loop_running: Arc<AtomicBool>,
 }
 
 impl GossipRuntime {
@@ -311,6 +388,165 @@ impl GossipRuntime {
     ) -> Option<saorsa_gossip_pubsub::PubSubStageStatsSnapshot> {
         let pubsub = self.pubsub.read().await;
         pubsub.stage_stats_snapshot()
+    }
+
+    /// Access the PubSub substrate admission controller (topic priority
+    /// registration and drop counters) directly from [`GossipRuntime`]
+    /// (issue #20).
+    #[must_use]
+    pub fn pubsub_admission(&self) -> &AdmissionControl {
+        self.pubsub_concrete.admission()
+    }
+
+    /// Access the PubSub peer-scoring engine directly from [`GossipRuntime`]
+    /// (issue #20).
+    #[must_use]
+    pub fn pubsub_peer_scoring(&self) -> &PeerScoring {
+        self.pubsub_concrete.peer_scoring()
+    }
+
+    /// Subscribe to typed HyParView view and SWIM liveness transition events
+    /// (issue #20).
+    #[must_use]
+    pub fn subscribe_membership_events(&self) -> broadcast::Receiver<MembershipEvent> {
+        HyParViewMembership::subscribe_events(&self.membership_concrete)
+    }
+
+    /// Register a handler for incoming [`GossipStreamType::Bulk`] frames
+    /// routed by [`Self::start`] (issue #20).
+    pub async fn set_bulk_handler(&self, handler: Arc<dyn BulkHandler>) {
+        *self.bulk_handler.write().await = Some(handler);
+    }
+
+    /// Remove any previously registered bulk frame handler.
+    pub async fn clear_bulk_handler(&self) {
+        *self.bulk_handler.write().await = None;
+    }
+
+    /// Send a bulk payload to `peer` over [`GossipStreamType::Bulk`]
+    /// (issue #20).
+    pub async fn send_bulk(&self, peer: PeerId, data: Bytes) -> Result<()> {
+        self.transport
+            .send_to_peer(peer, GossipStreamType::Bulk, data)
+            .await
+    }
+
+    /// Start the runtime's transport receive loop, dispatching incoming
+    /// Membership, PubSub (with authenticated session provenance), and Bulk
+    /// frames to their registered handlers (issue #20).
+    ///
+    /// Returns an error if a receive loop is already running for this runtime;
+    /// shut down the existing [`GossipRuntimeHandle`] before restarting.
+    pub fn start(&self) -> Result<GossipRuntimeHandle> {
+        if self
+            .receive_loop_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            anyhow::bail!("GossipRuntime receive loop is already running");
+        }
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let transport = Arc::clone(&self.transport);
+        let membership = Arc::clone(&self.membership_concrete);
+        let pubsub = Arc::clone(&self.pubsub_concrete);
+        let bulk_handler = Arc::clone(&self.bulk_handler);
+        let running_flag = Arc::clone(&self.receive_loop_running);
+
+        let task = tokio::spawn(async move {
+            let _running_guard = RunningFlagGuard(running_flag);
+            loop {
+                let received = tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            debug!("GossipRuntime receive loop shutting down");
+                            break;
+                        }
+                        continue;
+                    }
+                    res = transport.receive_message_with_session() => res,
+                };
+
+                let (peer, stream_type, data, session) = match received {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        debug!(error = %err, "GossipRuntime transport receive ended");
+                        break;
+                    }
+                };
+
+                match stream_type {
+                    GossipStreamType::Membership => {
+                        if let Err(err) = membership.dispatch_message(peer, &data).await {
+                            trace!(
+                                peer = %peer,
+                                error = %err,
+                                "GossipRuntime membership dispatch failed"
+                            );
+                        }
+                    }
+                    GossipStreamType::PubSub => {
+                        let res = match session {
+                            Some(session) => {
+                                pubsub.handle_authenticated_message(session, data).await
+                            }
+                            None => pubsub.handle_message(peer, data).await,
+                        };
+                        if let Err(err) = res {
+                            trace!(
+                                peer = %peer,
+                                error = %err,
+                                "GossipRuntime pubsub dispatch failed"
+                            );
+                        }
+                    }
+                    GossipStreamType::Bulk => {
+                        let handler = bulk_handler.read().await.clone();
+                        if let Some(handler) = handler {
+                            let ant_peer = AntPeerId(peer.to_bytes());
+                            match handler.handle_bulk(ant_peer, data).await {
+                                Ok(Some(reply)) => {
+                                    if let Err(err) = transport
+                                        .send_to_peer(peer, GossipStreamType::Bulk, reply)
+                                        .await
+                                    {
+                                        warn!(
+                                            peer = %peer,
+                                            error = %err,
+                                            "GossipRuntime failed to send bulk handler reply"
+                                        );
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    warn!(
+                                        peer = %peer,
+                                        error = %err,
+                                        "GossipRuntime bulk handler returned error"
+                                    );
+                                }
+                            }
+                        } else {
+                            trace!(
+                                peer = %peer,
+                                len = data.len(),
+                                "GossipRuntime dropped Bulk frame: no bulk handler registered"
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(GossipRuntimeHandle {
+            shutdown_tx,
+            running: Arc::clone(&self.receive_loop_running),
+            task: Some(task),
+        })
     }
 }
 
@@ -525,5 +761,187 @@ mod tests {
             msg.contains("does not match transport"),
             "error must explain the mismatch, got: {msg}"
         );
+    }
+
+    // === Issue #20: GossipRuntime surfaced APIs ===
+
+    #[tokio::test]
+    async fn runtime_exposes_admission_peer_scoring_and_membership_events() {
+        let runtime = GossipRuntimeBuilder::new()
+            .build()
+            .await
+            .expect("build runtime");
+
+        // Item 3: AdmissionControl and PeerScoring share state with `pubsub`.
+        let topic = TopicId::from_entity("x0x/test/critical-20");
+        runtime
+            .pubsub_admission()
+            .registry()
+            .register(topic, saorsa_gossip_types::TopicPriority::Critical);
+        assert_eq!(
+            runtime.pubsub_admission().registry().priority_for(&topic),
+            saorsa_gossip_types::TopicPriority::Critical
+        );
+        let _scores = runtime.pubsub_peer_scoring().snapshot();
+        assert!(runtime.pubsub_stage_stats().await.is_some());
+
+        // Item 4: MembershipEvent broadcast stream receives active/passive & SWIM events.
+        let mut events = runtime.subscribe_membership_events();
+        let peer = PeerId::new([0x42; 32]);
+        runtime
+            .membership
+            .read()
+            .await
+            .add_active(peer)
+            .await
+            .expect("add_active");
+
+        let mut saw_active_added = false;
+        let mut saw_swim_alive = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                MembershipEvent::ActivePeerAdded(p) if p == peer => saw_active_added = true,
+                MembershipEvent::SwimStateChanged {
+                    peer: p,
+                    current: saorsa_gossip_membership::PeerState::Alive,
+                    ..
+                } if p == peer => saw_swim_alive = true,
+                _ => {}
+            }
+        }
+        assert!(saw_active_added, "expected ActivePeerAdded event");
+        assert!(saw_swim_alive, "expected SwimStateChanged(Alive) event");
+
+        runtime
+            .membership
+            .read()
+            .await
+            .remove_active(peer)
+            .await
+            .expect("remove_active");
+        let mut saw_active_removed = false;
+        let mut saw_swim_dead = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                MembershipEvent::ActivePeerRemoved(p) if p == peer => saw_active_removed = true,
+                MembershipEvent::SwimStateChanged {
+                    peer: p,
+                    current: saorsa_gossip_membership::PeerState::Dead,
+                    ..
+                } if p == peer => saw_swim_dead = true,
+                _ => {}
+            }
+        }
+        assert!(saw_active_removed, "expected ActivePeerRemoved event");
+        assert!(saw_swim_dead, "expected SwimStateChanged(Dead) event");
+    }
+
+    struct EchoBulkHandler {
+        seen: Arc<tokio::sync::Notify>,
+        received: Arc<tokio::sync::Mutex<Vec<(AntPeerId, Bytes)>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BulkHandler for EchoBulkHandler {
+        async fn handle_bulk(
+            &self,
+            peer: AntPeerId,
+            data: Bytes,
+        ) -> saorsa_gossip_transport::LinkResult<Option<Bytes>> {
+            self.received.lock().await.push((peer, data));
+            self.seen.notify_one();
+            Ok(None)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn runtime_start_guards_double_start_and_dispatches_bulk_and_pubsub() {
+        let local: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let r1 = GossipRuntimeBuilder::new()
+            .bind_addr(local)
+            .build()
+            .await
+            .expect("r1");
+        let r2 = GossipRuntimeBuilder::new()
+            .bind_addr(local)
+            .build()
+            .await
+            .expect("r2");
+
+        let bulk_seen = Arc::new(tokio::sync::Notify::new());
+        let bulk_received = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        r2.set_bulk_handler(Arc::new(EchoBulkHandler {
+            seen: Arc::clone(&bulk_seen),
+            received: Arc::clone(&bulk_received),
+        }))
+        .await;
+
+        let h1 = r1.start().expect("start r1");
+        let h2 = r2.start().expect("start r2");
+        assert!(h1.is_running());
+        assert!(
+            r1.start().is_err(),
+            "second concurrent start() must fail while loop is running"
+        );
+
+        let r2_addr = saorsa_gossip_transport::testing::loopback_from(
+            r2.transport.node().local_addr().expect("r2 local_addr"),
+        );
+        r1.transport
+            .dial(r2.peer_id(), r2_addr)
+            .await
+            .expect("r1 dials r2");
+        saorsa_gossip_transport::testing::wait_until_connected(
+            &r1.transport,
+            r2.peer_id(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        saorsa_gossip_transport::testing::wait_until_connected(
+            &r2.transport,
+            r1.peer_id(),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+
+        // Item 1 + 2: Bulk frame sent via runtime.send_bulk reaches r2's BulkHandler.
+        r1.send_bulk(r2.peer_id(), Bytes::from_static(b"bulk-payload-20"))
+            .await
+            .expect("send_bulk");
+        tokio::time::timeout(std::time::Duration::from_secs(5), bulk_seen.notified())
+            .await
+            .expect("bulk handler invoked");
+        let items = bulk_received.lock().await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0 .0, r1.peer_id().to_bytes());
+        assert_eq!(items[0].1.as_ref(), b"bulk-payload-20");
+        drop(items);
+
+        // Item 2: PubSub frame dispatched by start() loop delivers to subscriber.
+        let topic = TopicId::from_entity("x0x/test/runtime-start-20");
+        let mut sub = r2.subscribe_ready(topic).await;
+        r1.pubsub
+            .read()
+            .await
+            .initialize_topic_peers(topic, vec![r2.peer_id()])
+            .await;
+        r1.pubsub
+            .read()
+            .await
+            .publish(topic, Bytes::from_static(b"pubsub-via-start"))
+            .await
+            .expect("publish");
+        let (from, payload) = tokio::time::timeout(std::time::Duration::from_secs(5), sub.recv())
+            .await
+            .expect("pubsub recv timeout")
+            .expect("pubsub recv some");
+        assert_eq!(from, r1.peer_id());
+        assert_eq!(payload.as_ref(), b"pubsub-via-start");
+
+        // Shutdown clears running flag so restart succeeds cleanly.
+        h1.shutdown().await;
+        h2.shutdown().await;
+        let h1_again = r1.start().expect("restart after shutdown succeeds");
+        h1_again.shutdown().await;
     }
 }

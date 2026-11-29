@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-11-29
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.33.0`** (from `=0.32.0`), adopting Wave 4 Phase 4B (`PathStandbyRelayV1` `0x50C7` standby MASQUE relay failover, `saorsa-labs/ant-quic#395`), Phase 4C-1 (`PREF64` / NAT64 IPv4-to-IPv6 synthesis, `saorsa-labs/ant-quic#394`), and removal of the unused `x25519-dalek` / `curve25519-dalek` dependency (`RUSTSEC-2026-0620`, `saorsa-labs/ant-quic#396`). `crates/pubsub/src/` is byte-identical to `0.7.2` with no gossip wire-format or API changes.
+
 ## [0.7.2] - 2026-11-29
 
 ### Changed

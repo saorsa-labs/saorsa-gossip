@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-11-28
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.31.1`** (from `=0.31.0`), picking up `saorsa-labs/ant-quic#390` so loopback-bound sockets and MASQUE hybrid relay sockets no longer open ephemeral `[::]:0` GSO/GRO probe sockets under strict loopback isolation. No wire-format or API changes from `0.7.0`.
+
 ## [0.7.0] - 2026-11-28
 
 ### Added

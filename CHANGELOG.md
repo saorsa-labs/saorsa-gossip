@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-11-29
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.32.0`** (from `=0.31.1`), adopting Wave 4 Phase 4A-3 (`saorsa-labs/ant-quic#392` / `#375`): `InConnectionMigrationV1` non-disruptive relay-to-direct migration without PQC re-handshakes or `AuthenticatedSession` generation rollovers, plus sequence-indexed RFC 9000 §5.1.1 peer CID retirement. No gossip wire-format or API changes from `0.7.1`.
+
 ## [0.7.1] - 2026-11-28
 
 ### Changed

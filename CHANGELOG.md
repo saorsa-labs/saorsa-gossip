@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-11-30
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.34.0`** (from `=0.33.0`), adopting dual-stack MASQUE relay server plumbing, Happy Eyeballs v2/v3 direct multi-candidate racing, Wave 3/4 `NodeConfig` knobs, and eclipse-resistant non-blocking bootstrap cache hardening with deterministic BLAKE3 v2 checksums (`saorsa-labs/ant-quic#397`, `#398`, ADR-023). `crates/pubsub/src/` is byte-identical to `0.7.3` with no gossip wire-format or API changes.
+
 ## [0.7.3] - 2026-11-29
 
 ### Changed

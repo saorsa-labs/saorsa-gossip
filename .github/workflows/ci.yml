@@ -122,6 +122,16 @@ jobs:
       - name: Run security audit
         run: cargo audit
 
+      - name: Guard published dependency graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree -e normal,build --workspace --exclude saorsa-gossip-legacy-compat-fixture --target all --prefix none -f '{p}' > /tmp/published-graph.txt
+          if grep -E '^(curve25519-dalek|lru v0\.1[0-7]\.)' /tmp/published-graph.txt; then
+            echo "::error::curve25519-dalek or lru <0.18 entered the published dependency graph" >&2
+            exit 1
+          fi
+
   docs:
     name: Documentation
     runs-on: ubuntu-latest

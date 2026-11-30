@@ -1,0 +1,5 @@
+[advisories]
+ignore = [
+    # dev-only legacy fixture via ant-quic 0.27 x25519-dalek; stable-only CI; x-only mult unaffected
+    "RUSTSEC-2026-0620",
+]

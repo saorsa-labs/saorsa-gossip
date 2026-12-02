@@ -40782,12 +40782,14 @@ mod wave1_136_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn wave2_slow_peer_does_not_block_critical_flush_under_pin2() {
         struct DelayedPeerTransport {
             inner: Arc<RecordingTransport>,
             slow_peer: PeerId,
             delay: Duration,
+            stall_started: std::sync::atomic::AtomicBool,
+            stall_finished: std::sync::atomic::AtomicBool,
         }
 
         #[async_trait::async_trait]
@@ -40811,7 +40813,9 @@ mod wave1_136_tests {
                 data: Bytes,
             ) -> Result<()> {
                 if peer == self.slow_peer && control_batch::is_control_batch(&data) {
+                    self.stall_started.store(true, Ordering::SeqCst);
                     tokio::time::sleep(self.delay).await;
+                    self.stall_finished.store(true, Ordering::SeqCst);
                 }
                 self.inner.send_to_peer(peer, stream_type, data).await
             }
@@ -40855,6 +40859,8 @@ mod wave1_136_tests {
             inner: Arc::clone(&inner_tr),
             slow_peer: slow_key.peer_id(),
             delay: Duration::from_millis(450),
+            stall_started: std::sync::atomic::AtomicBool::new(false),
+            stall_finished: std::sync::atomic::AtomicBool::new(false),
         });
         let sender = PlumtreePubSub::new_with_task_control(
             sender_key.peer_id(),
@@ -40911,13 +40917,19 @@ mod wave1_136_tests {
             state.lazy_peers.insert(fast_key.peer_id());
         }
 
-        // Wait just long enough for the 300 ms Normal coalesce tick to kick off
-        // the 450 ms stalled send to `slow_peer`.
-        tokio::time::sleep(Duration::from_millis(340)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !delayed_tr.stall_started.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("Normal coalesce tick must start the stalled send to slow_peer");
+        assert!(
+            !delayed_tr.stall_finished.load(Ordering::SeqCst),
+            "slow_peer send must still be in flight when the Critical IHAVE is queued"
+        );
 
-        // Now queue a Critical IHAVE for `fast_peer` while `slow_peer` is STILL
-        // blocked for another ~400 ms!
-        let crit_started = Instant::now();
+        let crit_started = tokio::time::Instant::now();
         {
             let mut g = sender.topics.write_topic(&crit_topic).await;
             g.get_mut(&crit_topic)
@@ -40947,8 +40959,13 @@ mod wave1_136_tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let slow_finished_first = delayed_tr.stall_finished.load(Ordering::SeqCst);
         let _ = sender.shutdown().await;
         let elapsed = fast_delivered_in.expect("Critical IHAVE must reach fast_peer");
+        assert!(
+            !slow_finished_first,
+            "Critical IHAVE must reach fast_peer before the 450 ms slow_peer send completes"
+        );
         assert!(
             elapsed < Duration::from_millis(100),
             "Critical IHAVE took {:?} — slow Normal peer (450 ms) must NEVER stall Critical notify!",

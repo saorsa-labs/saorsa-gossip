@@ -122,6 +122,17 @@ jobs:
       - name: Run security audit
         run: cargo audit
 
+      - name: Guard published dependency graph
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree -e normal,build --workspace --exclude saorsa-gossip-legacy-compat-fixture --target all --prefix none -f '{p}' | sort -u > published-graph.txt
+          if grep -E '^(curve25519-dalek v([0-4]\.|5\.0\.)|lru v0\.([0-9]|1[0-7])\.)' published-graph.txt; then
+            echo "::error::vulnerable curve25519-dalek (<5.1.0) or lru (<0.18) entered the published dependency graph"
+            exit 1
+          fi
+
   docs:
     name: Documentation
     runs-on: ubuntu-latest

@@ -37,7 +37,7 @@ bytes = "1.5"
 anyhow = "1.0"
 
 # Cryptography (PQC)
-saorsa-pqc = "0.5"
+saorsa-pqc = "0.5.2"
 
 # QUIC transport
 # 0.27.53: receive-generation (#272), guarded-send (#298), fatal-send driver

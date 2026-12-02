@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-02
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.35.0`** (from `=0.34.0`), adopting Phase 1 dual-stack NAT traversal & MASQUE IPv4↔IPv6 bridging fixes: per-family symmetric NAT & NAT type classification, dual-stack MASQUE forwarding across all three relay loops with `::ffff:` normalization, CGNAT/benchmarking address scope classification, proactive relay selection via `default_relay_addrs`, multi-candidate `connect_with_fallback_candidates` with authenticated `PeerId` verification and multi-coordinator failover, IPv6 candidate filtering/ordering, and `NodeConfig::extra_bind_slots` (`saorsa-labs/ant-quic#399`, `#400`). `crates/pubsub/src/` is byte-identical to `0.7.4` with no gossip wire-format or API changes.
+
 ## [0.7.4] - 2026-11-30
 
 ### Changed

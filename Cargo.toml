@@ -19,7 +19,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.7.7"
+version = "0.7.8"
 edition = "2021"
 authors = ["David Irvine <david@saorsalabs.com>"]
 license = "MIT OR Apache-2.0"
@@ -28,7 +28,7 @@ repository = "https://github.com/saorsa-labs/saorsa-gossip"
 [workspace.dependencies]
 serde_json = "1"
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1.53", features = ["full"] }
 tokio-util = "0.7"
 async-trait = "0.1"
 
@@ -76,7 +76,12 @@ saorsa-pqc = "0.5.2"
 # port mapping, and always-on PREF64/NAT64 synthesis; ant-quic #401, #402, ADR-024).
 # 0.36.1: heap-box P2pEndpoint dial, setup, and reachability futures so
 # downstream async callers stay within debug worker/test stacks (ant-quic #403).
-ant-quic = "=0.36.1"
+# 0.37.0: Phase 3 traversal — coordinated AQPM v1 relay punch, Easy-to-Hard
+# symmetric port spray, cross-platform OS network-change & sleep-wake monitor,
+# stateful IPv6 firewall-safe KeepAlivePolicy::PathAdaptive + NodeConfig
+# keep_alive_policy plumbing, and MIT OR Apache-2.0 header standardization
+# (ant-quic #404, #405, ADR-025).
+ant-quic = "=0.37.0"
 
 # Shared transport layer
 
@@ -98,17 +103,17 @@ tracing = "0.1"
 # We'll need delta-CRDT implementations
 
 # Internal crates (keep versions in sync automatically)
-saorsa-gossip-types = { version = "0.7.7", path = "crates/types" }
-saorsa-gossip-transport = { version = "0.7.7", path = "crates/transport" }
-saorsa-gossip-membership = { version = "0.7.7", path = "crates/membership" }
-saorsa-gossip-pubsub = { version = "0.7.7", path = "crates/pubsub" }
-saorsa-gossip-presence = { version = "0.7.7", path = "crates/presence" }
-saorsa-gossip-crdt-sync = { version = "0.7.7", path = "crates/crdt-sync" }
-saorsa-gossip-groups = { version = "0.7.7", path = "crates/groups" }
-saorsa-gossip-identity = { version = "0.7.7", path = "crates/identity" }
-saorsa-gossip-coordinator = { version = "0.7.7", path = "crates/coordinator" }
-saorsa-gossip-rendezvous = { version = "0.7.7", path = "crates/rendezvous" }
-saorsa-gossip-runtime = { version = "0.7.7", path = "crates/runtime" }
+saorsa-gossip-types = { version = "0.7.8", path = "crates/types" }
+saorsa-gossip-transport = { version = "0.7.8", path = "crates/transport" }
+saorsa-gossip-membership = { version = "0.7.8", path = "crates/membership" }
+saorsa-gossip-pubsub = { version = "0.7.8", path = "crates/pubsub" }
+saorsa-gossip-presence = { version = "0.7.8", path = "crates/presence" }
+saorsa-gossip-crdt-sync = { version = "0.7.8", path = "crates/crdt-sync" }
+saorsa-gossip-groups = { version = "0.7.8", path = "crates/groups" }
+saorsa-gossip-identity = { version = "0.7.8", path = "crates/identity" }
+saorsa-gossip-coordinator = { version = "0.7.8", path = "crates/coordinator" }
+saorsa-gossip-rendezvous = { version = "0.7.8", path = "crates/rendezvous" }
+saorsa-gossip-runtime = { version = "0.7.8", path = "crates/runtime" }
 
 # Testing
 proptest = "1.4"

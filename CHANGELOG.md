@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.8] - 2026-12-03
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.37.0`** (from `=0.36.1`), adopting Phase 3 NAT traversal and dual-stack connectivity (`saorsa-labs/ant-quic#404`, `#405`, ADR-025): `AQPM` v1 coordinated relay hole-punching, bounded Easy↔Hard symmetric port spray, cross-platform OS network-change & sleep-wake monitor, firewall-safe `KeepAlivePolicy::PathAdaptive` with `NodeConfig::keep_alive_policy` plumbing, and `MIT OR Apache-2.0` source header standardization. `crates/pubsub/src/` is byte-identical to `0.7.7` with no gossip wire-format or API changes.
+
 ## [0.7.7] - 2026-12-03
 
 ### Changed

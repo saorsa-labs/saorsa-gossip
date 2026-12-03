@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.9] - 2026-12-03
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.37.1`** (from `=0.37.0`), picking up `saorsa-labs/ant-quic#406` which fixes dual-stack IPv4-mapped IPv6 (`::ffff:`) address matching across in-connection migration path probing, `PATH_RESPONSE`, standby relay paths, and `PathResponses`. `crates/pubsub/src/` is byte-identical to `0.7.8` with no gossip wire-format or API changes.
+
 ## [0.7.8] - 2026-12-03
 
 ### Changed

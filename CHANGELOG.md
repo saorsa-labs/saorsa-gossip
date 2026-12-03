@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.6] - 2026-12-03
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.36.0`** (from `=0.35.0`), adopting Phase 2 NAT traversal & dual-stack connectivity: runtime-toggleable `MasqueRelayServer` with `RelayServiceQuota` and `GlobalRelayRateLimiter`, zero-STUN AutoNAT-v2 peer dial-back (`AQDB`/`AQDP`) and `probe_direct_reachability`, unified pure-Rust PCP (RFC 6887) + NAT-PMP (RFC 6886) + IPv6 pinholes + UPnP IGD port mapping, and always-on `PREF64` / NAT64 synthesis (`saorsa-labs/ant-quic#401`, `#402`, ADR-024).
+- **Required `saorsa-pqc >= 0.5.2`** (#158), clearing `RUSTSEC-2026-0620` (`curve25519-dalek`) from the published dependency graph, and hardened `wave2_slow_peer_does_not_block_critical_flush_under_pin2` test determinism. No gossip production code, outbound meter definition, or wire-format changes versus `0.7.5`.
+
 ## [0.7.5] - 2026-12-02
 
 ### Changed

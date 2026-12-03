@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.7] - 2026-12-03
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.36.1`** (from `=0.36.0`), picking up `saorsa-labs/ant-quic#403` which heap-boxes `P2pEndpoint` dial, setup, and dial-back reachability futures so downstream async callers stay safely within debug worker and test thread stacks. `crates/pubsub/src/` is byte-identical to `0.7.6` with no gossip wire-format or API changes.
+
 ## [0.7.6] - 2026-12-03
 
 ### Changed

@@ -19,7 +19,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.7.5"
+version = "0.7.6"
 edition = "2021"
 authors = ["David Irvine <david@saorsalabs.com>"]
 license = "MIT OR Apache-2.0"
@@ -70,7 +70,11 @@ saorsa-pqc = "0.5.2"
 # via default_relay_addrs, multi-candidate connect_with_fallback_candidates
 # with PeerId verification & multi-coordinator failover, IPv6 candidate
 # filtering, NodeConfig::extra_bind_slots; ant-quic #399, #400).
-ant-quic = "=0.35.0"
+# 0.36.0: Phase 2 NAT traversal & dual-stack connectivity (runtime-toggleable
+# MasqueRelayServer with RelayServiceQuota & GlobalRelayRateLimiter, zero-STUN
+# AutoNAT-v2 peer dial-back AQDB/AQDP, pure-Rust PCP/NAT-PMP/IPv6 pinhole/UPnP
+# port mapping, and always-on PREF64/NAT64 synthesis; ant-quic #401, #402, ADR-024).
+ant-quic = "=0.36.0"
 
 # Shared transport layer
 
@@ -92,17 +96,17 @@ tracing = "0.1"
 # We'll need delta-CRDT implementations
 
 # Internal crates (keep versions in sync automatically)
-saorsa-gossip-types = { version = "0.7.5", path = "crates/types" }
-saorsa-gossip-transport = { version = "0.7.5", path = "crates/transport" }
-saorsa-gossip-membership = { version = "0.7.5", path = "crates/membership" }
-saorsa-gossip-pubsub = { version = "0.7.5", path = "crates/pubsub" }
-saorsa-gossip-presence = { version = "0.7.5", path = "crates/presence" }
-saorsa-gossip-crdt-sync = { version = "0.7.5", path = "crates/crdt-sync" }
-saorsa-gossip-groups = { version = "0.7.5", path = "crates/groups" }
-saorsa-gossip-identity = { version = "0.7.5", path = "crates/identity" }
-saorsa-gossip-coordinator = { version = "0.7.5", path = "crates/coordinator" }
-saorsa-gossip-rendezvous = { version = "0.7.5", path = "crates/rendezvous" }
-saorsa-gossip-runtime = { version = "0.7.5", path = "crates/runtime" }
+saorsa-gossip-types = { version = "0.7.6", path = "crates/types" }
+saorsa-gossip-transport = { version = "0.7.6", path = "crates/transport" }
+saorsa-gossip-membership = { version = "0.7.6", path = "crates/membership" }
+saorsa-gossip-pubsub = { version = "0.7.6", path = "crates/pubsub" }
+saorsa-gossip-presence = { version = "0.7.6", path = "crates/presence" }
+saorsa-gossip-crdt-sync = { version = "0.7.6", path = "crates/crdt-sync" }
+saorsa-gossip-groups = { version = "0.7.6", path = "crates/groups" }
+saorsa-gossip-identity = { version = "0.7.6", path = "crates/identity" }
+saorsa-gossip-coordinator = { version = "0.7.6", path = "crates/coordinator" }
+saorsa-gossip-rendezvous = { version = "0.7.6", path = "crates/rendezvous" }
+saorsa-gossip-runtime = { version = "0.7.6", path = "crates/runtime" }
 
 # Testing
 proptest = "1.4"

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.10] - 2026-12-04
+
+### Changed
+
+- **Pinned `ant-quic` to `=0.37.2`** (from `=0.37.1`), picking up `saorsa-labs/ant-quic#407` Easy ↔ Hard linear-delta symmetric port-spray fixes (deterministic observed-port ordering, per-IP opener budget `16 -> 48`, relay-IP exclusion and ascending overflow cap in `local_punch_candidates`, and dual-stack multi-port target IP selection). `crates/pubsub/src/` is byte-identical to `0.7.9` with no gossip wire-format or API changes.
+
 ## [0.7.9] - 2026-12-03
 
 ### Changed

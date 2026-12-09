@@ -734,6 +734,8 @@ Licensed under either of:
 
 at your option.
 
+Copyright (c) 2025-2026 Saorsa Labs Ltd.
+
 ## 🙏 Acknowledgments
 
 Built on top of:

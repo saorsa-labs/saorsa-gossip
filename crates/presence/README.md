@@ -175,4 +175,4 @@ cargo test -p saorsa-gossip-presence -- --ignored
 
 ## License
 
-Dual-licensed under AGPL-3.0 or commercial license.
+Licensed under either of MIT or Apache-2.0, at your option (see the repository root `LICENSE-MIT` and `LICENSE-APACHE`).

@@ -58,6 +58,8 @@ pub(crate) const CAP_CONTENT_BOUND_MSG_ID: u64 = 1 << 3;
 /// 1-byte [`saorsa_gossip_types::TopicPriority`] tag) for pre-classification of
 /// unregistered topics under receive-pump pressure.
 pub(crate) const CAP_PRIORITY_HINT_V1: u64 = 1 << 4;
+pub(crate) const CAP_SINGLE_SIG_V1: u64 = 1 << 5;
+pub(crate) const SINGLE_SIG_SESSION_CAPS: u64 = CAP_SINGLE_SIG_V1 | CAP_CONTENT_BOUND_MSG_ID;
 /// Full Wave 2 capability bitmask advertised by this build.
 pub(crate) const LOCAL_WAVE2_CAPS: u64 = CAP_WIRE_PRUNE_GRAFT
     | CAP_IDONTWANT
@@ -703,7 +705,6 @@ impl KeyCache {
         self.sync_confirmed_wave2_sessions();
     }
 
-    #[cfg(test)]
     pub(crate) fn local_caps(&self) -> u64 {
         self.local_caps
     }

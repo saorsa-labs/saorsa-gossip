@@ -29,9 +29,14 @@ pub mod compat;
 mod control_batch;
 mod key_cache;
 pub mod peer_scoring;
+mod single_sig;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod single_sig_tests;
 pub mod timing;
 
 pub use key_cache::KeyCacheSnapshot;
+pub use single_sig::{InnerSignatureValidator, InnerVerdict, SingleSigStatsSnapshot};
 
 use crate::compat::PolicyTransport;
 use crate::timing::{AdaptiveCoolingConfig, PerPeerRttTracker};
@@ -3537,6 +3542,10 @@ pub struct GossipMessage {
 /// steady-state hot path.
 pub fn peek_message_kind(frame: &[u8]) -> Option<MessageKind> {
     let (_priority_hint, frame) = key_cache::strip_priority_hint(frame).ok()?;
+    if single_sig::is_single_sig(frame) {
+        single_sig::decode(frame).ok()?;
+        return Some(MessageKind::Eager);
+    }
     if control_batch::is_control_batch(frame) {
         let body = frame.strip_prefix(control_batch::CONTROL_BATCH_MARKER)?;
         control_batch::preflight_control_batch(body).ok()?;
@@ -3588,6 +3597,15 @@ pub struct InspectedMessageHeader {
 #[must_use]
 pub fn inspect_message_header(frame: &[u8]) -> Option<InspectedMessageHeader> {
     let (priority_hint, inner) = key_cache::strip_priority_hint(frame).ok()?;
+    if single_sig::is_single_sig(inner) {
+        let (topic, _payload) = single_sig::decode(inner).ok()?;
+        return Some(InspectedMessageHeader {
+            topic,
+            kind: MessageKind::Eager,
+            hop_local_control: false,
+            priority_hint,
+        });
+    }
     if control_batch::is_control_batch(inner) {
         let body = inner.strip_prefix(control_batch::CONTROL_BATCH_MARKER)?;
         control_batch::preflight_control_batch(body).ok()?;
@@ -4058,6 +4076,7 @@ struct CachedMessage {
     /// local publish API. Never inferred from a wire sender identity.
     local_origin: bool,
     inner_proof: Option<compat::VerifiedInner>,
+    single_sig_only: bool,
 }
 
 /// Number of trailing zero bytes in a payload — corruption discriminator for
@@ -6208,6 +6227,18 @@ impl TopicState {
         local_origin: bool,
         origin_auth: Option<CachedOriginAuth>,
     ) -> bool {
+        self.cache_message_entry(msg_id, payload, header, local_origin, origin_auth, false)
+    }
+
+    fn cache_message_entry(
+        &mut self,
+        msg_id: MessageIdType,
+        payload: Bytes,
+        header: MessageHeader,
+        local_origin: bool,
+        origin_auth: Option<CachedOriginAuth>,
+        single_sig_only: bool,
+    ) -> bool {
         debug!(
             target: "sg.payload.trace",
             stage = "cache_insert",
@@ -6233,6 +6264,7 @@ impl TopicState {
             dropped: false,
             local_origin,
             inner_proof: None,
+            single_sig_only,
         };
         let accepted = self.message_cache.insert(msg_id, cached);
         if accepted {
@@ -8481,11 +8513,66 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     pub fn set_wave2_capabilities_enabled(&self, enabled: bool) {
         if let Ok(mut cache) = self.key_cache.lock() {
             cache.set_local_caps(if enabled {
-                key_cache::LOCAL_WAVE2_CAPS
+                self.advertised_wave2_caps()
             } else {
                 0
             });
         }
+    }
+
+    fn advertised_wave2_caps(&self) -> u64 {
+        if self.transport.single_sig.enabled() {
+            key_cache::LOCAL_WAVE2_CAPS | key_cache::CAP_SINGLE_SIG_V1
+        } else {
+            key_cache::LOCAL_WAVE2_CAPS
+        }
+    }
+
+    /// Advertise (or stop advertising) `CAP_SINGLE_SIG_V1` (ADR-016, off by
+    /// default). Call before connecting: capabilities are immutable per
+    /// session generation, and a peer's confirmation echo must match the
+    /// advertised bitmask exactly, so toggling while sessions are mid-handshake
+    /// leaves those sessions on signed frames until their next generation.
+    /// Has no effect while Wave 2 capabilities are disabled.
+    pub fn set_single_signature_enabled(&self, enabled: bool) {
+        self.transport.single_sig.set_enabled(enabled);
+        if let Ok(mut cache) = self.key_cache.lock() {
+            let current = cache.local_caps();
+            if current != 0 {
+                cache.set_local_caps(self.advertised_wave2_caps());
+            }
+        }
+    }
+
+    /// Rollback switch (ADR-016): when `true`, stop emitting single-signature
+    /// frames immediately on every session while still accepting them.
+    pub fn set_single_signature_egress_killed(&self, killed: bool) {
+        self.transport.single_sig.set_egress_killed(killed);
+    }
+
+    /// Register the inner-signature validator that makes `topic` eligible for
+    /// single-signature frames. Replaces any prior validator for the topic.
+    pub fn register_inner_signature_validator(
+        &self,
+        topic: TopicId,
+        validator: Arc<dyn InnerSignatureValidator>,
+    ) {
+        self.transport.single_sig.register(topic, validator);
+    }
+
+    /// Remove `topic`'s inner-signature validator; the topic then sends and
+    /// accepts only signed frames. Idempotent.
+    pub fn unregister_inner_signature_validator(&self, topic: &TopicId) {
+        self.transport.single_sig.unregister(topic);
+    }
+
+    /// Single-signature frame counters.
+    pub fn single_signature_stats(&self) -> SingleSigStatsSnapshot {
+        self.transport.single_sig.snapshot()
+    }
+
+    fn single_sig_servable(&self, topic: &TopicId, peer: PeerId) -> bool {
+        self.transport.single_sig_servable(topic, peer)
     }
 
     /// Install an optional per-topic inbound acceptance filter consulted for
@@ -8907,6 +8994,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         } else {
             data
         };
+        if single_sig::is_single_sig(&data) {
+            return self.handle_single_sig_frame(from, session, &data).await;
+        }
         // Wave 2 (#137): unsigned coalesced 1-hop control batches are strictly
         // gated on a live mutually-authenticated ML-DSA-65 + ML-KEM-768 QUIC
         // session that has negotiated `CAP_UNSIGNED_CONTROL_V1`. Never stored
@@ -12320,6 +12410,46 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         self.handle_eager_admitted(from, topic, message, None).await
     }
 
+    async fn handle_single_sig_frame(
+        &self,
+        from: PeerId,
+        session: Option<saorsa_gossip_transport::AuthenticatedSession>,
+        data: &Bytes,
+    ) -> Result<()> {
+        let decode_started = Instant::now();
+        let (topic, payload) = match single_sig::decode(data) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                self.stage_stats.record_decode_failed();
+                self.transport.single_sig.record_refused();
+                return Err(error);
+            }
+        };
+        self.record_stage(PubSubStage::Decode, decode_started);
+        let validator = (self
+            .peer_can_accept_cap_session(session, key_cache::SINGLE_SIG_SESSION_CAPS)
+            && !self.transport.migration.registered(topic))
+        .then(|| self.transport.single_sig.validator(&topic))
+        .flatten();
+        let Some(validator) = validator else {
+            self.peer_scoring.record_invalid_message(topic, from);
+            self.transport.single_sig.record_refused();
+            return Err(anyhow!(
+                "single-signature frame refused: session not negotiated or topic has no inner validator"
+            ));
+        };
+        let payload = data.slice_ref(payload);
+        self.stage_stats.record_message_kind(MessageKind::Eager);
+        let message = GossipMessage {
+            header: single_sig::synthetic_header(topic, &payload, Self::current_unix_secs()),
+            payload: Some(payload),
+            signature: Vec::new(),
+            public_key: Vec::new(),
+        };
+        self.handle_eager_authenticated(from, topic, message, session, Some(validator))
+            .await
+    }
+
     async fn handle_eager_admitted(
         &self,
         from: PeerId,
@@ -12327,6 +12457,19 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         message: GossipMessage,
         session: Option<saorsa_gossip_transport::AuthenticatedSession>,
     ) -> Result<()> {
+        self.handle_eager_authenticated(from, topic, message, session, None)
+            .await
+    }
+
+    async fn handle_eager_authenticated(
+        &self,
+        from: PeerId,
+        topic: TopicId,
+        message: GossipMessage,
+        session: Option<saorsa_gossip_transport::AuthenticatedSession>,
+        inner_validator: Option<Arc<dyn InnerSignatureValidator>>,
+    ) -> Result<()> {
+        let single_sig_only = inner_validator.is_some();
         anyhow::ensure!(
             message.header.topic == topic && message.header.kind == MessageKind::Eager,
             "EAGER header mismatch"
@@ -12442,7 +12585,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 // Wave 1 (#136): ACK an already-verified signer key on the
                 // duplicate path without learning unverified keys or spending
                 // ML-DSA verification CPU.
-                self.note_duplicate_inbound_key(&message, session);
+                if !single_sig_only {
+                    self.note_duplicate_inbound_key(&message, session);
+                }
                 let lock_started = Instant::now();
                 let mut topics = self.topics.write_topic(&topic).await;
                 self.record_stage(PubSubStage::DedupeLockAcquire, lock_started);
@@ -12600,7 +12745,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // content-bound EAGER frames before spending ML-DSA-65 verification
         // CPU. `v3_seen_ids` retains seen IDs for `V3_SEEN_TTL_SECS` (360 s),
         // strictly covering `[now - 300 s, now + 60 s]`.
-        if is_v3 {
+        if is_v3 && !single_sig_only {
             let created_at = message
                 .header
                 .created_at_secs
@@ -12626,18 +12771,34 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
         }
 
-        if !self.verify_message_signature(&message) {
-            warn!(peer_id = %LogPeerId::from(from), msg_id = ?msg_id, "Invalid signature, dropping");
-            // X0X-0071 P4: a bad signature is the canonical invalid-message
-            // signal — record it against (topic, sender).
-            self.peer_scoring.record_invalid_message(topic, from);
-            return Err(anyhow!("Invalid signature"));
-        }
-
-        self.transport.migration.ingress(from, session, &message)?;
-        // x0x #1964: the gossip signer, derived once from the verified key.
-        let signer = PeerId::from_pubkey(&message.public_key);
-        self.note_verified_inbound_key_from(signer, &message, session);
+        let signer = if let Some(validator) = inner_validator.as_ref() {
+            let verdict = validator.verify(&topic, message.payload.as_deref().unwrap_or(&[]));
+            match verdict {
+                InnerVerdict::Valid { origin } => {
+                    self.transport.single_sig.record_accepted();
+                    PeerId::new(origin)
+                }
+                InnerVerdict::Invalid => {
+                    warn!(peer_id = %LogPeerId::from(from), msg_id = ?msg_id, "Invalid inner signature on single-signature frame, dropping");
+                    self.peer_scoring.record_invalid_message(topic, from);
+                    self.transport.single_sig.record_invalid();
+                    return Err(anyhow!("Invalid inner signature"));
+                }
+            }
+        } else {
+            if !self.verify_message_signature(&message) {
+                warn!(peer_id = %LogPeerId::from(from), msg_id = ?msg_id, "Invalid signature, dropping");
+                // X0X-0071 P4: a bad signature is the canonical invalid-message
+                // signal — record it against (topic, sender).
+                self.peer_scoring.record_invalid_message(topic, from);
+                return Err(anyhow!("Invalid signature"));
+            }
+            self.transport.migration.ingress(from, session, &message)?;
+            // x0x #1964: the gossip signer, derived once from the verified key.
+            let signer = PeerId::from_pubkey(&message.public_key);
+            self.note_verified_inbound_key_from(signer, &message, session);
+            signer
+        };
         let lock_started = Instant::now();
         let mut topics = self.topics.write_topic(&topic).await;
         self.record_stage(PubSubStage::DedupeLockAcquire, lock_started);
@@ -12753,16 +12914,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             len = payload.len(),
             zero_tail = payload_zero_tail(&payload),
         );
-        let origin_auth = CachedOriginAuth {
+        let origin_auth = (!single_sig_only).then(|| CachedOriginAuth {
             signature: message.signature.clone(),
             public_key: self.intern_pubkey(&message.public_key),
-        };
-        if state.cache_message_with_auth(
+        });
+        if state.cache_message_entry(
             msg_id,
             payload.clone(),
             message.header.clone(),
             false,
-            Some(origin_auth),
+            origin_auth,
+            single_sig_only,
         ) {
             state.set_inner_proof(msg_id, inner_proof);
         }
@@ -12876,6 +13038,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .eager_peers
                 .iter()
                 .filter(|&&p| p != from)
+                .filter(|&&p| !single_sig_only || self.single_sig_servable(&topic, p))
                 .copied()
                 .collect()
         } else {
@@ -12891,6 +13054,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     self.wave2_stats
                         .v3_egress_skipped_legacy
                         .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if single_sig_only && !self.single_sig_servable(&topic, peer) {
+                    self.transport.single_sig.record_unservable();
                     continue;
                 }
                 if state.peer_does_not_want(peer, &msg_id, now) {
@@ -13487,6 +13654,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     fn build_cached_eager_message(&self, cached: &CachedMessage) -> GossipMessage {
         let (signature, public_key) = match &cached.origin_auth {
             Some(auth) => (auth.signature.clone(), auth.public_key.to_vec()),
+            None if cached.single_sig_only => (Vec::new(), Vec::new()),
             None => (
                 self.sign_message(&cached.header),
                 self.signing_key.public_key().to_vec(),
@@ -13522,6 +13690,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             self.wave2_stats
                 .v3_egress_skipped_legacy
                 .fetch_add(1, Ordering::Relaxed);
+            return Ok(EagerReplyOutcome::Failed);
+        }
+        if cached.single_sig_only && !self.single_sig_servable(&topic, from) {
+            self.transport.single_sig.record_unservable();
             return Ok(EagerReplyOutcome::Failed);
         }
         debug!(peer_id = %from, msg_id = ?msg_id, "Sending EAGER in response to IWANT");
@@ -13690,6 +13862,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         self.wave2_stats
                             .v3_egress_skipped_legacy
                             .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if cached.single_sig_only && !self.single_sig_servable(&topic, from) {
+                        self.transport.single_sig.record_unservable();
                         continue;
                     }
                     debug!(
@@ -15112,6 +15288,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             skipped_in_flight = true;
                             continue;
                         }
+                        let peer_single_sig = transport.single_sig_servable(&topic_id, peer);
                         let filtered_ids: Vec<MessageIdType> = batch
                             .iter()
                             .copied()
@@ -15121,6 +15298,18 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                         .ihave_advertised
                                         .get(id)
                                         .is_some_and(|adv| adv.contains(&peer))
+                            })
+                            .filter(|id| {
+                                let unservable = !peer_single_sig
+                                    && state
+                                        .message_cache
+                                        .lru
+                                        .peek(id)
+                                        .is_some_and(|cached| cached.message.single_sig_only);
+                                if unservable {
+                                    transport.single_sig.record_unservable();
+                                }
+                                !unservable
                             })
                             .collect();
                         if filtered_ids.is_empty() {
@@ -15746,10 +15935,24 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             // checks gate consumption on ALL partitions (both CB
                             // and legacy) over the full batch.
                             let union_targets = ihave_targets.clone();
+                            let has_single_sig_only = batch.iter().any(|id| {
+                                state
+                                    .message_cache
+                                    .lru
+                                    .peek(id)
+                                    .is_some_and(|cached| cached.message.single_sig_only)
+                            });
                             let (mut cb_targets, mut legacy_targets): (Vec<PeerId>, Vec<PeerId>) =
                                 ihave_targets.into_iter().partition(|peer| {
                                     transport.supports_content_bound_msg_id(*peer)
+                                        && (!has_single_sig_only
+                                            || transport.single_sig_servable(topic_id, *peer))
                                 });
+                            if has_single_sig_only {
+                                for _ in &legacy_targets {
+                                    transport.single_sig.record_unservable();
+                                }
+                            }
                             let mut v3_ids = Vec::new();
                             let mut non_v3_batch = Vec::with_capacity(batch.len());
                             for &id in &batch {
@@ -15872,9 +16075,19 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     .is_some_and(|cached| cached.message.header.version == 3)
                             });
                         if has_v3 {
-                            let (cb_targets, legacy_targets): (Vec<PeerId>, Vec<PeerId>) = targets
-                                .into_iter()
-                                .partition(|peer| transport.supports_content_bound_msg_id(*peer));
+                            let has_single_sig_only = batch.iter().any(|id| {
+                                state
+                                    .message_cache
+                                    .lru
+                                    .peek(id)
+                                    .is_some_and(|cached| cached.message.single_sig_only)
+                            });
+                            let (cb_targets, legacy_targets): (Vec<PeerId>, Vec<PeerId>) =
+                                targets.into_iter().partition(|peer| {
+                                    transport.supports_content_bound_msg_id(*peer)
+                                        && (!has_single_sig_only
+                                            || transport.single_sig_servable(topic_id, *peer))
+                                });
                             let mut v3_ids = Vec::new();
                             let mut non_v3_batch = Vec::with_capacity(batch.len());
                             for &id in &batch {
@@ -16553,6 +16766,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 continue;
             }
             if (cached.header.version == 3 && !transport.supports_content_bound_msg_id(entry.peer))
+                || (cached.single_sig_only && !transport.single_sig_servable(&topic, entry.peer))
                 || transport
                     .migration
                     .admit_cache_serve(
@@ -16579,6 +16793,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             // have `origin_auth: None`.
             let (signature, public_key) = match &cached.origin_auth {
                 Some(auth) => (auth.signature.clone(), auth.public_key.to_vec()),
+                None if cached.single_sig_only => (Vec::new(), Vec::new()),
                 None => {
                     let header_bytes = match postcard::to_stdvec(&cached.header) {
                         Ok(bytes) => bytes,
@@ -19343,6 +19558,7 @@ mod tests {
             dropped: false,
             local_origin: false,
             inner_proof: None,
+            single_sig_only: false,
         }
     }
 
@@ -30790,6 +31006,7 @@ mod tests {
                     dropped: false,
                     local_origin: true,
                     inner_proof: None,
+                    single_sig_only: false,
                 },
                 Instant::now() - Duration::from_secs(2),
             );
@@ -31867,6 +32084,7 @@ mod tests {
             dropped: false,
             local_origin: true,
             inner_proof: None,
+            single_sig_only: false,
         };
         let relayed_cached = |id: MessageIdType| CachedMessage {
             payload: Bytes::from(vec![0u8; 256]),
@@ -31875,6 +32093,7 @@ mod tests {
             dropped: false,
             local_origin: false,
             inner_proof: None,
+            single_sig_only: false,
         };
         let entry_bytes = estimate_message_bytes(&local_cached([0; 32]));
         let mut cache = BoundedMessageCache::new(
@@ -32085,6 +32304,7 @@ mod tests {
                     dropped: false,
                     local_origin: true,
                     inner_proof: None,
+                    single_sig_only: false,
                 },
                 now - Duration::from_secs(2),
             );
@@ -32467,6 +32687,7 @@ mod tests {
                 dropped: false,
                 local_origin: true,
                 inner_proof: None,
+                single_sig_only: false,
             },
             Instant::now() - Duration::from_secs(2),
         );
@@ -39170,7 +39391,7 @@ mod wave1_136_tests {
 
     /// Helper: complete mutual `Hello` + `Capabilities` handshake between two
     /// `PlumtreePubSub<RecordingTransport>` nodes for session generation `gen`.
-    async fn negotiate_wave2_pair(
+    pub(super) async fn negotiate_wave2_pair(
         a: &PlumtreePubSub<RecordingTransport>,
         a_transport: &RecordingTransport,
         b: &PlumtreePubSub<RecordingTransport>,

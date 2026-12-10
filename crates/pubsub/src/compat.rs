@@ -951,12 +951,15 @@ fn control_work(message: &GossipMessage) -> Result<usize> {
     Ok(count.max(1))
 }
 
+const SINGLE_SIG_ENCODING: u8 = 2;
+
 /// Internal adapter makes every existing foreground/background send share policy.
 pub(crate) struct PolicyTransport<T> {
     pub(crate) inner: Arc<T>,
     pub(crate) migration: Arc<LegacyMigration>,
     key: Arc<MlDsaKeyPair>,
     key_cache: Option<Arc<Mutex<crate::key_cache::KeyCache>>>,
+    pub(crate) single_sig: Arc<crate::single_sig::SingleSigState>,
 }
 impl<T> PolicyTransport<T> {
     #[cfg(test)]
@@ -966,6 +969,7 @@ impl<T> PolicyTransport<T> {
             migration: Arc::new(LegacyMigration::default()),
             key,
             key_cache: None,
+            single_sig: Arc::default(),
         }
     }
     pub(crate) fn new_with_key_cache(
@@ -978,6 +982,7 @@ impl<T> PolicyTransport<T> {
             migration: Arc::new(LegacyMigration::default()),
             key,
             key_cache: Some(cache),
+            single_sig: Arc::default(),
         }
     }
 }
@@ -1015,6 +1020,53 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         })
     }
 
+    pub(crate) fn single_sig_servable(&self, topic: &TopicId, peer: PeerId) -> bool {
+        if !self.single_sig.may_emit(topic) || self.migration.registered(*topic) {
+            return false;
+        }
+        let Some(cache) = &self.key_cache else {
+            return false;
+        };
+        let Some(session) = self.authenticated_session(peer) else {
+            return false;
+        };
+        cache.lock().is_ok_and(|state| {
+            state.supports_cap(session, crate::key_cache::SINGLE_SIG_SESSION_CAPS)
+        })
+    }
+
+    fn single_sig_frame_for(
+        &self,
+        session: AuthenticatedSession,
+        bytes: &Bytes,
+        encoded: &mut HashMap<([u8; 32], u8, Option<TopicPriority>), Bytes>,
+    ) -> Option<([u8; 32], Bytes)> {
+        if bytes.first() != Some(&3) || self.single_sig.egress_killed() {
+            return None;
+        }
+        let raw = crate::single_sig::split_raw_eager(bytes)?;
+        let topic = raw.header.topic;
+        if raw.header.version != 3
+            || !self.single_sig.is_eligible(&topic)
+            || self.migration.registered(topic)
+        {
+            return None;
+        }
+        let cache = self.key_cache.as_ref()?;
+        if !cache.lock().is_ok_and(|state| {
+            state.supports_cap(session, crate::key_cache::SINGLE_SIG_SESSION_CAPS)
+        }) {
+            return None;
+        }
+        let msg_id = raw.header.msg_id;
+        if let Some(frame) = encoded.get(&(msg_id, SINGLE_SIG_ENCODING, None)) {
+            return Some((msg_id, frame.clone()));
+        }
+        let (_, msg_id, frame) = crate::single_sig::from_raw_eager(bytes)?;
+        encoded.insert((msg_id, SINGLE_SIG_ENCODING, None), frame.clone());
+        Some((msg_id, frame))
+    }
+
     pub(crate) fn wire_bytes_for_peers(
         &self,
         peers: &[PeerId],
@@ -1039,7 +1091,7 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         peer: PeerId,
         bytes: &Bytes,
         priority: TopicPriority,
-        encoded: &mut HashMap<([u8; 32], bool, Option<TopicPriority>), Bytes>,
+        encoded: &mut HashMap<([u8; 32], u8, Option<TopicPriority>), Bytes>,
     ) -> Bytes {
         if crate::key_cache::has_priority_hint(bytes) {
             return bytes.clone();
@@ -1065,6 +1117,18 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
             }
             Err(_) => (false, None),
         };
+        if let Some((msg_id, frame)) = self.single_sig_frame_for(session, bytes, encoded) {
+            let Some(hint) = priority_hint else {
+                return frame;
+            };
+            let cache_key = (msg_id, SINGLE_SIG_ENCODING, Some(hint));
+            if let Some(wire) = encoded.get(&cache_key) {
+                return wire.clone();
+            }
+            let wire = crate::key_cache::prepend_priority_hint(hint, &frame);
+            encoded.insert(cache_key, wire.clone());
+            return wire;
+        }
         if crate::key_cache::is_v3(bytes) || crate::control_batch::is_control_batch(bytes) {
             if let Some(hint) = priority_hint {
                 let is_reserved = crate::key_cache::inspect_header(bytes)
@@ -1114,7 +1178,7 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
             .is_ok_and(|mut state| state.supports_ref(session, signer));
         let cache_key = (
             *blake3::hash(&prepared).as_bytes(),
-            reference,
+            u8::from(reference),
             priority_hint,
         );
         if let Some(wire) = encoded.get(&cache_key) {
@@ -1259,6 +1323,56 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
                 )
                 .await;
         }
+        if crate::single_sig::is_single_sig(&inner_bytes) {
+            let cache = self
+                .key_cache
+                .as_ref()
+                .ok_or_else(|| anyhow!("key-cache transport state unavailable"))?;
+            let session = self
+                .authenticated_session(peer)
+                .ok_or_else(|| anyhow!("single-signature frame requires authenticated session"))?;
+            if let Some((_, hint_session)) = priority_hint {
+                ensure!(
+                    hint_session == session,
+                    "priority hint session changed before single-signature send"
+                );
+            }
+            let (topic, _) = crate::single_sig::decode(&inner_bytes)?;
+            ensure!(
+                self.single_sig.may_emit(&topic) && !self.migration.registered(topic),
+                "single-signature egress not permitted for topic"
+            );
+            {
+                let state = cache.lock().map_err(|_| anyhow!("key cache poisoned"))?;
+                ensure!(
+                    state.supports_cap(session, crate::key_cache::SINGLE_SIG_SESSION_CAPS),
+                    "single-signature capability not confirmed on session"
+                );
+            }
+            let single_sig = Arc::clone(&self.single_sig);
+            let result = self
+                .inner
+                .send_to_peer_guarded(
+                    peer,
+                    stream,
+                    Arc::new(move |actual| {
+                        ensure!(
+                            actual == session,
+                            "single-signature session changed before send"
+                        );
+                        Ok(bytes.clone())
+                    }),
+                )
+                .await;
+            if result.is_ok() {
+                single_sig.record_sent();
+            }
+            return result;
+        }
+        ensure!(
+            !crate::single_sig::is_unsigned_raw_eager(&inner_bytes),
+            "unsigned EAGER copy may only leave as a single-signature frame"
+        );
         if crate::key_cache::is_v3(&inner_bytes) {
             let cache = self
                 .key_cache

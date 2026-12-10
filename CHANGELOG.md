@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Not for release until a testnet run shows mixed versions (0.7.10 and this build) interoperate (D3 ruling, 9 Dec 2026)
+
+### Added
+
+- **Negotiated single-signature (SGSS) eager frames** (D3 / A6 part 1, [ADR-016](docs/adr/ADR-016-negotiated-single-signature-frames.md), Proposed). Off by default. New capability bit `CAP_SINGLE_SIG_V1` (`1 << 5`), used only together with `CAP_CONTENT_BOUND_MSG_ID`. On sessions that confirmed both bits, eager frames on topics with a registered inner-signature validator travel as `\xffSGSS\x01 ‖ topic ‖ varint len ‖ payload`, with no outer ML-DSA signature or key. The receiver recomputes the content-bound v3 msg_id, so signed and unsigned copies dedupe together. Non-negotiating peers, including 0.7.10, receive byte-identical signed frames, and unsigned-only relay copies are never sent, advertised or served to them.
+- New public API: `InnerSignatureValidator`, `InnerVerdict`, `PlumtreePubSub::{register_inner_signature_validator, unregister_inner_signature_validator, set_single_signature_enabled, set_single_signature_egress_killed, single_signature_stats}`, and `SingleSigStatsSnapshot`. `set_single_signature_enabled` must be called before connecting. The egress kill switch stops SGSS emission immediately while still accepting inbound SGSS.
+- `peek_message_kind` and `inspect_message_header` recognise SGSS frames.
+
 ## [0.7.10] - 2026-12-04
 
 ### Changed

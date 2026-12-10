@@ -1,0 +1,22 @@
+[package]
+name = "saorsa-gossip-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+saorsa-gossip-pubsub = { path = "../crates/pubsub" }
+
+[[bin]]
+name = "single_sig_decode"
+path = "fuzz_targets/single_sig_decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

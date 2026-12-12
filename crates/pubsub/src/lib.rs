@@ -4785,9 +4785,8 @@ struct IhaveFlushWork {
     /// so neither partition can consume shared IDs from `pending_ihave` or wipe
     /// `ihave_advertised` while the sibling partition still has pending targets.
     partition_union: Option<(Vec<MessageIdType>, Vec<PeerId>, bool)>,
-    /// 0.7.11: send this `IHAVE` as an unsigned Wave 2 control batch
-    /// (`HopControlOp::IHave`). Only set for unregistered topics whose
-    /// targets all negotiated `CAP_UNSIGNED_CONTROL_V1`.
+    /// Only set for unregistered topics whose targets all negotiated
+    /// `CAP_UNSIGNED_CONTROL_V1`.
     unsigned_control: bool,
 }
 
@@ -4982,10 +4981,8 @@ struct TopicState {
     /// Wave 1 (#136): peers recently demoted on duplicate receipt are held out
     /// of eager re-graft until the deadline expires (`DUPLICATE_PRUNE_BACKOFF`).
     prune_backoff: HashMap<PeerId, Instant>,
-    /// 0.7.11: peers that sent us a wire `PRUNE` for this topic. While the
-    /// deadline is in the future they receive no lazy `IHAVE`, late-offer
-    /// `IHAVE` or anti-entropy digest for this topic. Cleared immediately on
-    /// inbound `GRAFT` / `IWANT` from the peer. Local-only (no wire change).
+    /// Peers that sent us a wire `PRUNE` for this topic get no `IHAVE` or
+    /// anti-entropy digest until the deadline, or until they `GRAFT`/`IWANT`.
     remote_prune_backoff: HashMap<PeerId, Instant>,
     /// Last score-driven eager replacement pass.
     last_opportunistic_graft: Option<Instant>,
@@ -5696,14 +5693,24 @@ impl TopicState {
     /// Wave 2 (#137): deterministically sample up to `cap` (`D_lazy`) lazy
     /// peers for a Normal/Bulk IHAVE round so lazy advertisement traffic stays
     /// `O(D_lazy)` regardless of mesh size.
-    fn sample_lazy_peers_for_wave2(&self, topic: TopicId, tick: u64, cap: usize) -> Vec<PeerId> {
-        if self.lazy_peers.len() <= cap {
-            return self.lazy_peers.iter().copied().collect();
-        }
-        let mut ranked: Vec<([u8; 32], PeerId)> = self
+    fn sample_lazy_peers_for_wave2(
+        &self,
+        topic: TopicId,
+        tick: u64,
+        cap: usize,
+        exclude: &HashSet<PeerId>,
+    ) -> Vec<PeerId> {
+        let eligible: Vec<PeerId> = self
             .lazy_peers
             .iter()
             .copied()
+            .filter(|peer| !exclude.contains(peer))
+            .collect();
+        if eligible.len() <= cap {
+            return eligible;
+        }
+        let mut ranked: Vec<([u8; 32], PeerId)> = eligible
+            .into_iter()
             .map(|peer| {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"sg-wave2-dlazy");
@@ -5757,8 +5764,7 @@ impl TopicState {
 
     fn apply_wire_prune_at(&mut self, peer: PeerId, now: Instant) -> bool {
         if !self.eager_peers.contains(&peer) {
-            // 0.7.11: a repeated PRUNE from an existing lazy member refreshes
-            // the sender-side IHAVE suppression; non-members are never added.
+            // Non-members are never added.
             if self.lazy_peers.contains(&peer) {
                 self.remote_prune_backoff
                     .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
@@ -5973,17 +5979,14 @@ impl TopicState {
         }
     }
 
-    /// 0.7.11: `true` while `peer` is inside the sender-side backoff armed by
-    /// its wire `PRUNE` for this topic.
     fn remote_prune_suppressed_at(&self, peer: PeerId, now: Instant) -> bool {
         self.remote_prune_backoff
             .get(&peer)
             .is_some_and(|until| *until > now)
     }
 
-    /// 0.7.11: lazy peers currently under remote PRUNE backoff are treated as
-    /// already handed `batch` so `pending_ihave` still drains for every other
-    /// peer. Returns the suppressed peers.
+    /// Suppressed peers count as already handed `batch` so `pending_ihave`
+    /// still drains.
     fn hand_off_remote_pruned_lazy_peers_at(
         &mut self,
         batch: &[MessageIdType],
@@ -7233,6 +7236,7 @@ impl TopicState {
         self.drop_eager_reply_records_for_peer(peer);
         let cooling = self.peer_cooling.remove(&peer).is_some();
         self.prune_backoff.remove(&peer);
+        self.remote_prune_backoff.remove(&peer);
         NotConnectedEviction {
             eager,
             lazy,
@@ -7251,6 +7255,8 @@ impl TopicState {
             self.peer_cooling.remove(peer);
         }
         self.prune_backoff
+            .retain(|peer, _| connected_set.contains(peer));
+        self.remote_prune_backoff
             .retain(|peer, _| connected_set.contains(peer));
         removed
     }
@@ -8242,28 +8248,21 @@ pub type InboundTopicFilter = Arc<dyn Fn(&TopicId) -> bool + Send + Sync>;
 /// See [`PlumtreePubSub::set_refused_topic_filter`].
 pub type RefusedTopicFilter = Arc<dyn Fn(&TopicId) -> bool + Send + Sync>;
 
-/// Maximum distinct peers tracked by the refused-topic PRUNE rate limiter.
 const MAX_REFUSED_PRUNE_PEERS: usize = 1_024;
-/// Maximum distinct refused topics tracked per peer by the PRUNE rate limiter.
 const MAX_REFUSED_PRUNE_TOPICS_PER_PEER: usize = 32;
-/// Maximum refused-topic wire PRUNEs emitted to one peer per
-/// [`DUPLICATE_PRUNE_BACKOFF`] window, across all topics.
 const MAX_REFUSED_PRUNES_PER_PEER_PER_WINDOW: u32 = 16;
 
-/// Per-peer refused-topic PRUNE rate-limit state. Lives on
-/// [`PlumtreePubSub`], never in `TopicState`, so refusal never creates topics.
+/// Never stored in `TopicState`, so refusal never creates topics.
 #[derive(Debug)]
 struct RefusedPrunePeerState {
     window_start: Instant,
     window_count: u32,
+    last_prune: Instant,
     by_topic: HashMap<TopicId, Instant>,
 }
 
-/// Bounded `(peer, topic)` refused-topic PRUNE rate limiter: at most one PRUNE
-/// per `(topic, peer)` per [`DUPLICATE_PRUNE_BACKOFF`], and at most
-/// [`MAX_REFUSED_PRUNES_PER_PEER_PER_WINDOW`] per peer per window. Each peer
-/// has its own topic table so a hostile peer cannot evict another peer's
-/// entries.
+/// Each peer has its own topic table so a hostile peer cannot evict another
+/// peer's entries.
 #[derive(Debug, Default)]
 struct RefusedPruneLimiter {
     peers: HashMap<PeerId, RefusedPrunePeerState>,
@@ -8274,12 +8273,12 @@ impl RefusedPruneLimiter {
         let window = DUPLICATE_PRUNE_BACKOFF;
         if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_REFUSED_PRUNE_PEERS {
             self.peers
-                .retain(|_, state| now.saturating_duration_since(state.window_start) < window);
+                .retain(|_, state| now.saturating_duration_since(state.last_prune) < window);
             if self.peers.len() >= MAX_REFUSED_PRUNE_PEERS {
                 let oldest = self
                     .peers
                     .iter()
-                    .min_by_key(|(_, state)| state.window_start)
+                    .min_by_key(|(_, state)| state.last_prune)
                     .map(|(peer, _)| *peer);
                 if let Some(oldest) = oldest {
                     self.peers.remove(&oldest);
@@ -8292,6 +8291,7 @@ impl RefusedPruneLimiter {
             .or_insert_with(|| RefusedPrunePeerState {
                 window_start: now,
                 window_count: 0,
+                last_prune: now,
                 by_topic: HashMap::new(),
             });
         if now.saturating_duration_since(state.window_start) >= window {
@@ -8327,6 +8327,7 @@ impl RefusedPruneLimiter {
         }
         state.by_topic.insert(topic, now);
         state.window_count = state.window_count.saturating_add(1);
+        state.last_prune = now;
         true
     }
 }
@@ -8420,10 +8421,7 @@ pub struct PlumtreePubSub<T: GossipTransport + 'static> {
     /// frames so Leaf consumers can reject unsubscribed topics cleanly without
     /// creating phantom `TopicState` entries.
     inbound_topic_filter: Arc<StdRwLock<Option<InboundTopicFilter>>>,
-    /// Optional locally refused-topic predicate (see
-    /// [`Self::set_refused_topic_filter`]).
     refused_topic_filter: Arc<StdRwLock<Option<RefusedTopicFilter>>>,
-    /// Rate limiter for wire PRUNEs emitted on refused-topic EAGER.
     refused_prune_limiter: Arc<Mutex<RefusedPruneLimiter>>,
     /// Wave 2 (#137): immediate wake signal for `Critical`-priority topic
     /// `IHAVE`s (`<= 25 ms` under A06) so revocation digests never wait for a
@@ -8692,8 +8690,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
     }
 
-    /// `true` when `topic` is locally refused and is not a registered
-    /// ADR-013 legacy-compat topic.
     fn is_topic_refused(&self, topic: &TopicId) -> bool {
         if self.transport.migration.registered(*topic) {
             return false;
@@ -8717,9 +8713,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .is_ok_and(|mut limiter| limiter.claim(topic, peer, now))
     }
 
-    /// Emit a rate-limited wire `PRUNE(topic)` to `peer` because it pushed an
-    /// `EAGER` on a locally refused topic. No-op for peers without
-    /// `CAP_WIRE_PRUNE_GRAFT` (legacy peers get nothing new on the wire).
     async fn prune_refused_topic_sender_at(&self, topic: TopicId, peer: PeerId, now: Instant) {
         if !self.peer_supports_cap(peer, key_cache::CAP_WIRE_PRUNE_GRAFT) {
             return;
@@ -9177,10 +9170,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .handle_unsigned_control_batch(from, session, batch)
                 .await;
         }
-        // 0.7.11: locally refused topics are dropped before key-cache miss
-        // queuing, ML-DSA verification, or `TopicState` creation. An EAGER on
-        // a refused topic earns its sender one rate-limited wire PRUNE so a
-        // 0.7.10+ sender demotes us from its eager set for that topic only.
+        // Must run before key-cache miss queuing, ML-DSA verification and
+        // `TopicState` creation.
         if let Ok((header, false)) = key_cache::inspect_header(&data) {
             if self.is_topic_refused(&header.topic) {
                 match header.kind {
@@ -9386,8 +9377,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
                 self.transport.migration.ingress(from, session, &message)?;
                 self.note_verified_inbound_key(&message, session);
-                self.record_verified_inbound_from_peer(topic_id, from, msg_kind)
-                    .await;
+                if !self.is_topic_refused(&topic_id) {
+                    self.record_verified_inbound_from_peer(topic_id, from, msg_kind)
+                        .await;
+                }
                 // IWANT payload contains Vec<MessageIdType>
                 if let Some(payload) = &message.payload {
                     let decode_started = Instant::now();
@@ -12603,8 +12596,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             message.header.topic == topic && message.header.kind == MessageKind::Eager,
             "EAGER header mismatch"
         );
-        // 0.7.11: never admit EAGER on a locally refused topic, including
-        // key-cache replays and direct callers that bypass `dispatch_message`.
+        // Key-cache replays and direct callers bypass the `dispatch_message` gate.
         if self.is_topic_refused(&topic) {
             self.record_refused_topic_drop();
             return Ok(());
@@ -13336,7 +13328,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         topic: TopicId,
         msg_ids: Vec<MessageIdType>,
     ) -> Result<()> {
-        if !self.inbound_topic_accepted(&topic) || self.is_topic_refused(&topic) {
+        if self.is_topic_refused(&topic) {
+            self.record_refused_topic_drop();
+            return Ok(());
+        }
+        if !self.inbound_topic_accepted(&topic) {
             return Ok(());
         }
         let lock_started = Instant::now();
@@ -13629,8 +13625,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         msg_ids: Vec<MessageIdType>,
         local_origin_only: bool,
     ) -> Result<bool> {
-        // 0.7.11: a refused topic only ever serves our own cached messages
-        // (publish-without-subscribe custody) and never adopts the requester.
         let refused = self.is_topic_refused(&topic);
         let local_origin_only = local_origin_only || refused;
         let lock_started = Instant::now();
@@ -13646,7 +13640,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if !local_origin_only {
             state.touch();
         }
-        // 0.7.11: an IWANT means the peer wants this topic's IHAVEs again.
         state.remote_prune_backoff.remove(&from);
 
         let mut to_send = Vec::new();
@@ -14227,19 +14220,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
         for op in batch.ops {
             let topic = op.topic();
-            if !self.inbound_topic_accepted(&topic) {
-                continue;
-            }
-            // 0.7.11: refused topics ignore every unsigned control op except
-            // IWANT against existing (publish-without-subscribe) topic state,
-            // which `handle_iwant_admitted_filtered` serves local-origin only.
-            if self.is_topic_refused(&topic) {
+            let refused = self.is_topic_refused(&topic);
+            if refused {
                 let serve_iwant = matches!(op, control_batch::HopControlOp::IWant { .. })
                     && self.topics.read_topic(&topic).await.contains_key(&topic);
                 if !serve_iwant {
                     self.record_refused_topic_drop();
                     continue;
                 }
+            }
+            if !self.inbound_topic_accepted(&topic) {
+                continue;
             }
             // Enforce per-op capability bits symmetrically with the signed ingress path.
             let required_op_cap = match &op {
@@ -14265,13 +14256,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             self.stage_stats.record_message_kind(kind);
             // Only refresh peer cooling when the topic already exists or the op
             // legitimately creates topic state (IHave/IWant/AntiEntropy).
-            if matches!(
-                op,
-                control_batch::HopControlOp::IHave { .. }
-                    | control_batch::HopControlOp::IWant { .. }
-                    | control_batch::HopControlOp::AntiEntropyDigest { .. }
-                    | control_batch::HopControlOp::AntiEntropyResponse { .. }
-            ) {
+            if !refused
+                && matches!(
+                    op,
+                    control_batch::HopControlOp::IHave { .. }
+                        | control_batch::HopControlOp::IWant { .. }
+                        | control_batch::HopControlOp::AntiEntropyDigest { .. }
+                        | control_batch::HopControlOp::AntiEntropyResponse { .. }
+                )
+            {
                 self.record_verified_inbound_from_peer(topic, from, kind)
                     .await;
             }
@@ -14375,7 +14368,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 );
                 return Ok(());
             }
-            // 0.7.11: a GRAFT means the peer wants this topic again.
             state.remote_prune_backoff.remove(&from);
             let now = Instant::now();
             state.touch();
@@ -15371,8 +15363,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         .copied()
                         .collect();
 
-                    // 0.7.11: peers that PRUNEd this topic get no lazy IHAVE
-                    // during their backoff; they count as handed off.
                     let remote_pruned = state.hand_off_remote_pruned_lazy_peers_at(&batch, now);
                     let mut all_selected = state.stranded_ihave_targets_for(&batch);
                     for peer in state.lazy_withheld_targets_for(&batch) {
@@ -15380,12 +15370,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             all_selected.push(peer);
                         }
                     }
-                    let mut lazy_selected: Vec<PeerId> = if is_critical {
-                        state.lazy_peers.iter().copied().collect()
+                    let lazy_selected: Vec<PeerId> = if is_critical {
+                        state
+                            .lazy_peers
+                            .iter()
+                            .copied()
+                            .filter(|p| !remote_pruned.contains(p))
+                            .collect()
                     } else {
-                        state.sample_lazy_peers_for_wave2(topic_id, coalesce_tick, WAVE2_D_LAZY_CAP)
+                        state.sample_lazy_peers_for_wave2(
+                            topic_id,
+                            coalesce_tick,
+                            WAVE2_D_LAZY_CAP,
+                            &remote_pruned,
+                        )
                     };
-                    lazy_selected.retain(|p| !remote_pruned.contains(p));
                     let selected_set: HashSet<PeerId> = lazy_selected.iter().copied().collect();
                     let unsampled_wave2: Vec<PeerId> = state
                         .lazy_peers
@@ -16186,9 +16185,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     // v3 IDs even when Wave-2 and legacy targets share a batch.
                     if let Some((batch, targets)) = state.retained_announce_work() {
                         let unregistered = !transport.migration.registered(*topic_id);
-                        // 0.7.11: Wave-2 targets get an unsigned control-batch
-                        // IHAVE (~100 B) instead of a signed one (~4-5 KB);
-                        // legacy targets and registered topics stay signed.
                         let (unsigned_targets, signed_targets): (Vec<PeerId>, Vec<PeerId>) =
                             if unregistered {
                                 targets
@@ -16465,13 +16461,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 && ihave_targets.len() == 1
                 && !transport.migration.registered(topic_id)
                 && transport.supports_unsigned_control_v1(ihave_targets[0]);
-            // 0.7.11: retained / late-offer IHAVEs to Wave-2 peers ride an
-            // unsigned control batch. Re-check the capability at send time; a
-            // target that lost it is retried (signed) on a later tick.
             let use_unsigned_ihave = kind == MessageKind::IHave
                 && unsigned_control
                 && !transport.migration.registered(topic_id);
             let mut ihave_targets = ihave_targets;
+            // A target that lost the capability since queuing is retried
+            // signed on a later tick.
             if use_unsigned_ihave {
                 ihave_targets.retain(|peer| transport.supports_unsigned_control_v1(*peer));
                 if ihave_targets.is_empty() {
@@ -17694,8 +17689,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     continue;
                 }
 
-                // Collect all peers (eager + lazy) for random selection,
-                // skipping peers inside their remote PRUNE backoff (0.7.11).
+                // Collect all peers (eager + lazy) for random selection
                 let suppress_at = Instant::now();
                 let all_peers: Vec<PeerId> = state
                     .eager_peers

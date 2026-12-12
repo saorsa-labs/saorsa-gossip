@@ -1,6 +1,3 @@
-//! 0.7.11: locally refused topics (`set_refused_topic_filter`), the
-//! rate-limited wire PRUNE they emit, the sender-side remote-PRUNE IHAVE
-//! backoff, and unsigned retained / late-offer IHAVEs for Wave-2 peers.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::tests::{key_cache_eager, test_peer_id, test_signing_key, RecordingTransport};
@@ -23,15 +20,12 @@ fn session(peer: PeerId) -> saorsa_gossip_transport::AuthenticatedSession {
     }
 }
 
-/// Inner frame bytes with any hop-local priority hint removed.
 fn inner(frame: &Bytes) -> Option<&[u8]> {
     key_cache::strip_priority_hint(frame)
         .ok()
         .map(|(_, rest)| rest)
 }
 
-/// Frames sent to `peer` after index `since` that carry `topic`
-/// (signed frames by header, unsigned control batches by any op).
 fn topic_frames_to(
     tr: &RecordingTransport,
     peer: PeerId,
@@ -57,7 +51,6 @@ fn topic_frames_to(
         .collect()
 }
 
-/// Unsigned control-batch ops sent to `peer` after `since`.
 fn control_ops_to(
     tr: &RecordingTransport,
     peer: PeerId,
@@ -76,7 +69,6 @@ fn control_ops_to(
         .collect()
 }
 
-/// Signed (non-control-batch) frames of `kind` for `topic` sent to `peer` after `since`.
 fn signed_kind_to(
     tr: &RecordingTransport,
     peer: PeerId,
@@ -127,7 +119,6 @@ fn eager_wire(topic: TopicId, id: u8) -> Bytes {
         .into()
 }
 
-/// Confirm a session with `peer` on `node` that negotiated only `caps`.
 fn grant_partial_caps(node: &Node, tr: &RecordingTransport, peer: PeerId, caps: u64, now: Instant) {
     tr.set_session(peer, 1);
     let mut kc = node.key_cache.lock().expect("kc");
@@ -164,7 +155,6 @@ async fn flush_signed_ihaves(node: &Node, rotation: &mut LateOfferRotation) {
     .await;
 }
 
-/// Sender `s` and refusing receiver `r` with a negotiated Wave-2 session.
 async fn wave2_pair(
     now: Instant,
 ) -> (Node, Arc<RecordingTransport>, Node, Arc<RecordingTransport>) {
@@ -176,8 +166,6 @@ async fn wave2_pair(
     (s, s_tr, r, r_tr)
 }
 
-/// Receiver refuses `bus`, answers the sender's EAGER with one unsigned
-/// PRUNE, and returns that PRUNE frame.
 async fn refuse_and_capture_prune(
     s: &Node,
     r: &Node,
@@ -197,8 +185,6 @@ async fn refuse_and_capture_prune(
     prunes[0].clone()
 }
 
-// (a) A refusing node PRUNEs the sender, which then stops EAGER and IHAVE for
-// that topic to it; refused IHAVE/AE (signed and unsigned) cost nothing.
 #[tokio::test]
 async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
     let now = Instant::now();
@@ -233,7 +219,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
     assert_eq!(stats.wire_prune_sent, 1);
     assert_eq!(stats.refused_topic_dropped, 1);
 
-    // The sender honours the existing wire PRUNE: eager -> lazy + backoffs.
     s.handle_authenticated_message(session(r.peer_id), prune)
         .await
         .expect("sender accepts PRUNE");
@@ -247,7 +232,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
         assert!(state.eager_peers.contains(&c), "other eager peer untouched");
     }
 
-    // Subsequent publish: zero EAGER to the refusing peer, still to c.
     let s_before = s_tr.sent_frames().len();
     s.publish(bus, Bytes::from_static(b"after-prune"))
         .await
@@ -258,8 +242,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
     );
     assert!(!topic_frames_to(&s_tr, c, bus, s_before).is_empty());
 
-    // Lazy IHAVE paths (Wave-2 unsigned and signed flush) skip the peer
-    // during its backoff, and pending_ihave still drains.
     s.drive_wave2_flush_at(Instant::now(), true, 1).await;
     let mut rotation = LateOfferRotation::default();
     flush_signed_ihaves(&s, &mut rotation).await;
@@ -276,8 +258,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
         .pending_ihave
         .is_empty());
 
-    // Refused IHAVE / AE (unsigned and signed) to the receiver: zero verify,
-    // zero TopicState, zero GRAFT timers, zero IWANT.
     let ids = vec![[0x42; 32]];
     let unsigned = control_batch::encode_control_batch(vec![
         control_batch::HopControlOp::IHave {
@@ -321,7 +301,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
         "refused IHAVE/AE must not trigger IWANT or any reply"
     );
 
-    // GRAFT and IWANT from the peer each clear the sender-side suppression.
     let graft = control_batch::encode_control_batch(vec![control_batch::HopControlOp::Graft {
         topic: bus,
         msg_id: None,
@@ -363,7 +342,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
         .contains_key(&r.peer_id));
 }
 
-// (b) Refusing one topic never affects another topic's mesh or delivery.
 #[tokio::test]
 async fn refused_topic_prune_leaves_other_topics_unaffected() {
     let now = Instant::now();
@@ -399,7 +377,6 @@ async fn refused_topic_prune_leaves_other_topics_unaffected() {
         "inbox EAGER still delivered to the peer that refused bus"
     );
 
-    // The receiver still accepts inbox EAGER and sends no PRUNE for it.
     let r_before = r_tr.sent_frames().len();
     let prunes_before = r.wave2_stats().wire_prune_sent;
     r.handle_authenticated_message(session(s.peer_id), eager_wire(inbox, 9))
@@ -417,8 +394,6 @@ async fn refused_topic_prune_leaves_other_topics_unaffected() {
     assert!(topic_frames_to(&r_tr, s.peer_id, bus, r_before).is_empty());
 }
 
-// (c) One PRUNE per (topic, peer) per backoff window; per-peer cap of 16
-// distinct topics per window; other peers' quota is independent.
 #[tokio::test]
 async fn refused_topic_prune_is_rate_limited_per_topic_and_per_peer() {
     let now = Instant::now();
@@ -443,14 +418,12 @@ async fn refused_topic_prune_is_rate_limited_per_topic_and_per_peer() {
     assert_eq!(r.wave2_stats().refused_topic_prune_sent, 1);
     assert_eq!(r.wave2_stats().refused_topic_dropped, 10);
 
-    // After the backoff window the next refused EAGER earns a fresh PRUNE.
     let later = Instant::now() + DUPLICATE_PRUNE_BACKOFF + Duration::from_secs(1);
     r.prune_refused_topic_sender_at(bus, s.peer_id, later).await;
     assert_eq!(r.wave2_stats().refused_topic_prune_sent, 2);
     r.prune_refused_topic_sender_at(bus, s.peer_id, later).await;
     assert_eq!(r.wave2_stats().refused_topic_prune_sent, 2);
 
-    // Spray 32 distinct refused topics from one peer: capped at 16.
     let spray_at = later + DUPLICATE_PRUNE_BACKOFF * 3;
     for i in 0..32u8 {
         let topic = TopicId::new([0xd0 ^ i; 32]);
@@ -468,7 +441,6 @@ async fn refused_topic_prune_is_rate_limited_per_topic_and_per_peer() {
             "refused-topic PRUNE must never create TopicState"
         );
     }
-    // A second honest peer's quota is untouched by the first peer's spray.
     r.prune_refused_topic_sender_at(TopicId::new([0xd0; 32]), p2.peer_id, spray_at)
         .await;
     assert_eq!(
@@ -500,8 +472,6 @@ fn refused_prune_limiter_memory_is_bounded() {
     assert!(state.by_topic.len() <= MAX_REFUSED_PRUNE_TOPICS_PER_PEER);
 }
 
-// (d) Retained-announce and late-offer IHAVEs: unsigned control batch for
-// Wave-2 peers, signed for legacy peers and registered ADR-013 topics.
 #[tokio::test]
 async fn retained_and_late_ihaves_are_unsigned_for_wave2_and_signed_for_legacy() {
     let now = Instant::now();
@@ -523,7 +493,6 @@ async fn retained_and_late_ihaves_are_unsigned_for_wave2_and_signed_for_legacy()
         id
     };
 
-    // Retained announce.
     let topic = TopicId::new([0xa1; 32]);
     let id = {
         let mut guard = host.topics.write_topic(&topic).await;
@@ -576,7 +545,6 @@ async fn retained_and_late_ihaves_are_unsigned_for_wave2_and_signed_for_legacy()
         .retained_announce_work()
         .is_none());
 
-    // Late local offer.
     let late_topic = TopicId::new([0xa2; 32]);
     let late_id = {
         let mut guard = host.topics.write_topic(&late_topic).await;
@@ -614,7 +582,6 @@ async fn retained_and_late_ihaves_are_unsigned_for_wave2_and_signed_for_legacy()
         1
     );
 
-    // Registered ADR-013 topic: stays signed even for a Wave-2 peer.
     let reg_spec = crate::compat::SignedKvTopic::new(
         "fixture/refused-topic-reg",
         crate::compat::SignedKvFamily::Delta,
@@ -650,8 +617,6 @@ async fn retained_and_late_ihaves_are_unsigned_for_wave2_and_signed_for_legacy()
     );
 }
 
-// (e) Peers without CAP_WIRE_PRUNE_GRAFT (legacy, partial caps) and
-// unauthenticated ingress get nothing new on the wire.
 #[tokio::test]
 async fn refused_topic_sends_nothing_to_peers_without_prune_capability() {
     let now = Instant::now();
@@ -664,7 +629,6 @@ async fn refused_topic_sends_nothing_to_peers_without_prune_capability() {
     let bus = TopicId::new([0xb8; 32]);
     r.set_refused_topic_filter(Some(Arc::new(move |topic| *topic == bus)));
 
-    // Partial-caps peer: CAP_UNSIGNED_CONTROL_V1 only, no CAP_WIRE_PRUNE_GRAFT.
     let partial = test_signing_key().peer_id();
     grant_partial_caps(&r, &r_tr, partial, key_cache::CAP_UNSIGNED_CONTROL_V1, now);
     assert!(!r.peer_supports_cap(partial, key_cache::CAP_WIRE_PRUNE_GRAFT));
@@ -677,7 +641,6 @@ async fn refused_topic_sends_nothing_to_peers_without_prune_capability() {
     r.handle_authenticated_message(session(partial), eager_wire(bus, 2))
         .await
         .expect("partial-caps eager dropped");
-    // Unauthenticated ingress from an otherwise Wave-2 peer: no PRUNE either.
     r.handle_message(w2.peer_id, eager_wire(bus, 3))
         .await
         .expect("unauthenticated eager dropped");
@@ -695,7 +658,6 @@ async fn refused_topic_sends_nothing_to_peers_without_prune_capability() {
     assert!(r.topics.read_topic(&bus).await.get(&bus).is_none());
 }
 
-// (f) Publish-without-subscribe custody and the ADR-013 guard.
 #[tokio::test]
 async fn refused_topic_serves_local_origin_iwant_without_adopting_requester() {
     let now = Instant::now();
@@ -703,7 +665,6 @@ async fn refused_topic_serves_local_origin_iwant_without_adopting_requester() {
     let bus = TopicId::new([0xb9; 32]);
     r.set_refused_topic_filter(Some(Arc::new(move |topic| *topic == bus)));
 
-    // No TopicState: IWANT is ignored outright.
     let iwant = |id: MessageIdType| {
         control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
             topic: bus,
@@ -716,7 +677,6 @@ async fn refused_topic_serves_local_origin_iwant_without_adopting_requester() {
         .expect("iwant");
     assert!(r.topics.read_topic(&bus).await.get(&bus).is_none());
 
-    // Existing state with a local-origin message (publish-without-subscribe).
     let local_id = {
         let mut guard = r.topics.write_topic(&bus).await;
         let state = guard.entry(bus).or_insert_with(|| r.new_topic_state());
@@ -743,7 +703,6 @@ async fn refused_topic_serves_local_origin_iwant_without_adopting_requester() {
     }
     let _ = s_tr;
 
-    // Registered ADR-013 topics are never short-circuited by the filter.
     r.set_refused_topic_filter(Some(Arc::new(|_| true)));
     let reg_spec = crate::compat::SignedKvTopic::new(
         "fixture/refused-topic-guard",
@@ -758,8 +717,6 @@ async fn refused_topic_serves_local_origin_iwant_without_adopting_requester() {
     assert!(!r.is_topic_refused(&reg_topic));
 }
 
-// (g) A peer with CAP_WIRE_PRUNE_GRAFT but not CAP_UNSIGNED_CONTROL_V1 gets
-// the signed `MessageKind::Prune` fallback, and a sender honours it.
 #[tokio::test]
 async fn refused_topic_prune_falls_back_to_signed_for_prune_only_peer() {
     let now = Instant::now();
@@ -799,8 +756,6 @@ async fn refused_topic_prune_falls_back_to_signed_for_prune_only_peer() {
     assert!(state.remote_prune_suppressed_at(r.peer_id, Instant::now()));
 }
 
-// A refusing node that later subscribes recovers within one RTT: its IWANT
-// clears the sender-side suppression and lazy IHAVEs resume.
 #[tokio::test]
 async fn refused_then_subscribed_peer_iwant_resumes_ihave() {
     let now = Instant::now();
@@ -814,7 +769,6 @@ async fn refused_then_subscribed_peer_iwant_resumes_ihave() {
         .await
         .expect("prune");
 
-    // While suppressed, a publish advertises nothing to r.
     let before = s_tr.sent_frames().len();
     s.publish(bus, Bytes::from_static(b"while-refused"))
         .await
@@ -822,7 +776,6 @@ async fn refused_then_subscribed_peer_iwant_resumes_ihave() {
     s.drive_wave2_flush_at(Instant::now(), true, 1).await;
     assert!(topic_frames_to(&s_tr, r.peer_id, bus, before).is_empty());
 
-    // r subscribes (stops refusing) and pulls: the IWANT clears suppression.
     r.set_refused_topic_filter(None);
     let iwant = control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
         topic: bus,
@@ -852,4 +805,308 @@ async fn refused_then_subscribed_peer_iwant_resumes_ihave() {
         ),
         "lazy IHAVE to r resumes after its IWANT, got {ops:?}"
     );
+}
+
+fn signed_ihave_ids_to(
+    tr: &RecordingTransport,
+    peer: PeerId,
+    topic: TopicId,
+    since: usize,
+) -> Vec<Vec<MessageIdType>> {
+    tr.sent_frames()[since..]
+        .iter()
+        .filter(|(to, _, _)| *to == peer)
+        .filter_map(|(_, _, frame)| {
+            let bytes = inner(frame)?;
+            if control_batch::is_control_batch(bytes) {
+                return None;
+            }
+            let msg = if key_cache::is_v3(bytes) {
+                match key_cache::decode(bytes).ok()? {
+                    key_cache::Decoded::Full(msg, _) | key_cache::Decoded::Ref(msg, _) => msg,
+                }
+            } else {
+                postcard::from_bytes::<GossipMessage>(bytes).ok()?
+            };
+            (msg.header.topic == topic && msg.header.kind == MessageKind::IHave)
+                .then(|| postcard::from_bytes(msg.payload.as_ref()?).ok())
+                .flatten()
+        })
+        .collect()
+}
+
+async fn cache_local_origin(node: &Node, topic: TopicId, body: &'static [u8]) -> MessageIdType {
+    let mut guard = node.topics.write_topic(&topic).await;
+    let state = guard.entry(topic).or_insert_with(|| node.new_topic_state());
+    let payload = Bytes::from_static(body);
+    let mut header = MessageHeader::new(topic, MessageKind::Eager, 10);
+    header.seal_payload_hash(Some(&payload));
+    let id = header.msg_id;
+    state.cache_message(id, payload, header, true);
+    id
+}
+
+#[tokio::test]
+async fn retained_v3_announce_partitions_wave2_cb_only_and_legacy_targets() {
+    let now = Instant::now();
+    let (host, host_tr) = node();
+    let (w2, w2_tr) = node();
+    let (legacy, legacy_tr) = node();
+    legacy.set_wave2_capabilities_enabled(false);
+    negotiate_wave2_pair(&host, &host_tr, &w2, &w2_tr, 1, now).await;
+    negotiate_wave2_pair(&host, &host_tr, &legacy, &legacy_tr, 1, now).await;
+    let cb_only = test_signing_key().peer_id();
+    grant_partial_caps(
+        &host,
+        &host_tr,
+        cb_only,
+        key_cache::CAP_CONTENT_BOUND_MSG_ID,
+        now,
+    );
+    assert!(host.transport.supports_unsigned_control_v1(w2.peer_id));
+    assert!(host.transport.supports_content_bound_msg_id(w2.peer_id));
+    assert!(host.transport.supports_content_bound_msg_id(cb_only));
+    assert!(!host.transport.supports_unsigned_control_v1(cb_only));
+    assert!(!host.transport.supports_content_bound_msg_id(legacy.peer_id));
+
+    let topic = TopicId::new([0xa3; 32]);
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let (id_v3, id_v1) = {
+        let mut guard = host.topics.write_topic(&topic).await;
+        let state = guard.entry(topic).or_insert_with(|| host.new_topic_state());
+        let p3 = Bytes::from_static(b"retained-v3");
+        let mut h3 = MessageHeader::new(topic, MessageKind::Eager, 10);
+        h3.seal_content_bound_v3(Some(&p3), created_at);
+        let id3 = h3.msg_id;
+        state.cache_message(id3, p3, h3, true);
+        let p1 = Bytes::from_static(b"retained-v1");
+        let mut h1 = MessageHeader::new(topic, MessageKind::Eager, 10);
+        h1.seal_payload_hash(Some(&p1));
+        let id1 = h1.msg_id;
+        state.cache_message(id1, p1, h1, true);
+        for id in [id3, id1] {
+            state.queue_lazy_withheld(id, &[w2.peer_id, cb_only, legacy.peer_id], false);
+            state
+                .lazy_withheld
+                .iter_mut()
+                .find(|entry| entry.msg_id == id)
+                .expect("entry")
+                .retain_until = Some(now + Duration::from_secs(10));
+        }
+        (id3, id1)
+    };
+
+    let before = host_tr.sent_frames().len();
+    let mut rotation = LateOfferRotation::default();
+    flush_signed_ihaves(&host, &mut rotation).await;
+
+    let both: HashSet<MessageIdType> = [id_v3, id_v1].into_iter().collect();
+    let w2_ids: HashSet<MessageIdType> = control_ops_to(&host_tr, w2.peer_id, before)
+        .into_iter()
+        .filter_map(|op| match op {
+            control_batch::HopControlOp::IHave { topic: t, msg_ids } if t == topic => Some(msg_ids),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(w2_ids, both);
+    assert!(signed_ihave_ids_to(&host_tr, w2.peer_id, topic, before).is_empty());
+
+    let cb_ids: HashSet<MessageIdType> = signed_ihave_ids_to(&host_tr, cb_only, topic, before)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(cb_ids, both);
+    assert!(control_ops_to(&host_tr, cb_only, before).is_empty());
+
+    assert_eq!(
+        signed_ihave_ids_to(&host_tr, legacy.peer_id, topic, before),
+        vec![vec![id_v1]]
+    );
+    assert!(control_ops_to(&host_tr, legacy.peer_id, before).is_empty());
+
+    assert!(host
+        .topics
+        .read_topic(&topic)
+        .await
+        .get(&topic)
+        .expect("topic")
+        .retained_announce_work()
+        .is_none());
+}
+
+#[tokio::test]
+async fn refused_topic_dropped_counts_every_refused_control_kind_only() {
+    let now = Instant::now();
+    let (s, _s_tr, r, r_tr) = wave2_pair(now).await;
+    let bus = TopicId::new([0xbc; 32]);
+    let inbox = TopicId::new([0x1d; 32]);
+    r.set_refused_topic_filter(Some(Arc::new(move |topic| *topic == bus)));
+    let ids = vec![[0x46; 32]];
+    let verifies_before = r.verify_by_kind_stats();
+
+    let unsigned_ops = vec![
+        control_batch::HopControlOp::IHave {
+            topic: bus,
+            msg_ids: ids.clone(),
+        },
+        control_batch::HopControlOp::IWant {
+            topic: bus,
+            msg_ids: ids.clone(),
+        },
+        control_batch::HopControlOp::Prune { topic: bus },
+        control_batch::HopControlOp::Graft {
+            topic: bus,
+            msg_id: None,
+        },
+        control_batch::HopControlOp::IDontWant {
+            topic: bus,
+            msg_ids: ids.clone(),
+        },
+        control_batch::HopControlOp::AntiEntropyDigest {
+            topic: bus,
+            msg_ids: ids.clone(),
+        },
+        control_batch::HopControlOp::AntiEntropyResponse {
+            topic: bus,
+            missing_ids: ids.clone(),
+        },
+    ];
+    let unsigned_count = unsigned_ops.len() as u64;
+    r.handle_authenticated_message(
+        session(s.peer_id),
+        control_batch::encode_control_batch(unsigned_ops).expect("encode"),
+    )
+    .await
+    .expect("refused unsigned ops are ignored");
+    assert_eq!(r.wave2_stats().refused_topic_dropped, unsigned_count);
+
+    let signed_kinds = [
+        MessageKind::IHave,
+        MessageKind::IWant,
+        MessageKind::Prune,
+        MessageKind::Graft,
+        MessageKind::IDontWant,
+        MessageKind::AntiEntropy,
+    ];
+    for kind in signed_kinds {
+        let frame = signed_frame(&s, bus, kind, postcard::to_stdvec(&ids).expect("ids"));
+        r.handle_authenticated_message(session(s.peer_id), frame)
+            .await
+            .expect("refused signed control is ignored");
+    }
+    assert_eq!(
+        r.wave2_stats().refused_topic_dropped,
+        unsigned_count + signed_kinds.len() as u64
+    );
+    assert_eq!(r.verify_by_kind_stats(), verifies_before);
+    assert!(r.topics.read_topic(&bus).await.get(&bus).is_none());
+    let dropped = r.wave2_stats().refused_topic_dropped;
+
+    let accepted = control_batch::encode_control_batch(vec![control_batch::HopControlOp::IHave {
+        topic: inbox,
+        msg_ids: vec![[0x47; 32]],
+    }])
+    .expect("encode");
+    r.handle_authenticated_message(session(s.peer_id), accepted)
+        .await
+        .expect("accepted IHAVE");
+    assert_eq!(r.wave2_stats().refused_topic_dropped, dropped);
+
+    let local_id = cache_local_origin(&r, bus, b"custody").await;
+    let before = r_tr.sent_frames().len();
+    let iwant = control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
+        topic: bus,
+        msg_ids: vec![local_id],
+    }])
+    .expect("iwant");
+    r.handle_authenticated_message(session(s.peer_id), iwant)
+        .await
+        .expect("custody IWANT served");
+    assert!(!topic_frames_to(&r_tr, s.peer_id, bus, before).is_empty());
+    assert_eq!(r.wave2_stats().refused_topic_dropped, dropped);
+}
+
+#[tokio::test]
+async fn refused_custody_iwant_for_unknown_id_does_not_touch_topic_state() {
+    let now = Instant::now();
+    let (s, _s_tr, r, r_tr) = wave2_pair(now).await;
+    let bus = TopicId::new([0xbe; 32]);
+    r.set_refused_topic_filter(Some(Arc::new(move |topic| *topic == bus)));
+    cache_local_origin(&r, bus, b"custody").await;
+    let stale = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("instant");
+    {
+        let mut guard = r.topics.write_topic(&bus).await;
+        guard.get_mut(&bus).expect("topic").last_activity = stale;
+    }
+
+    let unknown = vec![[0x57; 32]];
+    let unsigned = control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
+        topic: bus,
+        msg_ids: unknown.clone(),
+    }])
+    .expect("iwant");
+    let signed = signed_frame(
+        &s,
+        bus,
+        MessageKind::IWant,
+        postcard::to_stdvec(&unknown).expect("ids"),
+    );
+    let before = r_tr.sent_frames().len();
+    for frame in [unsigned, signed] {
+        r.handle_authenticated_message(session(s.peer_id), frame)
+            .await
+            .expect("refused custody IWANT");
+    }
+
+    let guard = r.topics.read_topic(&bus).await;
+    let state = guard.get(&bus).expect("custody state kept");
+    assert_eq!(state.last_activity, stale);
+    assert!(!state.lazy_peers.contains(&s.peer_id));
+    assert!(!state.eager_peers.contains(&s.peer_id));
+    assert!(topic_frames_to(&r_tr, s.peer_id, bus, before).is_empty());
+}
+
+#[tokio::test]
+async fn wave2_lazy_sample_excludes_remote_pruned_peers_before_cap() {
+    let (n, _tr) = node();
+    let mut state = n.new_topic_state();
+    let topic = TopicId::new([0xbf; 32]);
+    let now = Instant::now();
+    let suppressed: Vec<PeerId> = (0..45u8).map(|i| test_peer_id(0x40 + i)).collect();
+    let active: Vec<PeerId> = (0..5u8).map(|i| test_peer_id(0x90 + i)).collect();
+    for peer in suppressed.iter().chain(&active) {
+        state.lazy_peers.insert(*peer);
+    }
+    for peer in &suppressed {
+        state
+            .remote_prune_backoff
+            .insert(*peer, now + DUPLICATE_PRUNE_BACKOFF);
+    }
+    let remote_pruned = state.hand_off_remote_pruned_lazy_peers_at(&[[0x58; 32]], now);
+    assert_eq!(remote_pruned.len(), suppressed.len());
+
+    let active_set: HashSet<PeerId> = active.iter().copied().collect();
+    for tick in 0..64u64 {
+        let sampled: HashSet<PeerId> = state
+            .sample_lazy_peers_for_wave2(topic, tick, WAVE2_D_LAZY_CAP, &remote_pruned)
+            .into_iter()
+            .collect();
+        assert_eq!(sampled, active_set, "tick {tick}");
+    }
+
+    for i in 0..10u8 {
+        state.lazy_peers.insert(test_peer_id(0xa0 + i));
+    }
+    for tick in 0..64u64 {
+        let sampled =
+            state.sample_lazy_peers_for_wave2(topic, tick, WAVE2_D_LAZY_CAP, &remote_pruned);
+        assert_eq!(sampled.len(), WAVE2_D_LAZY_CAP);
+        assert!(sampled.iter().all(|peer| !remote_pruned.contains(peer)));
+    }
 }

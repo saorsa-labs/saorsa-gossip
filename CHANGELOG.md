@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.12] - 2026-12-12
+
+No wire-format change. No gossip source, API or default changes versus `0.7.11`; dependency pin only.
+
+### Changed
+
+- **Moved the `ant-quic` pin to `~0.37.3`** (from `=0.37.2`), picking up `saorsa-labs/ant-quic` #443 (respawn relay-to-direct migration when a superseded relayed connection is re-promoted), #444 (stop GSO batching when the first datagram is below `MIN_PACKET_SPACE`) and #446 (never probe or accept the relay's own address as a direct migration target). The tilde pin accepts later `0.37.x` patch releases.
+
 ## [0.7.11] - 2026-12-12
 
 No wire-format change: no new message kind, control op, capability bit or field. Interoperates with 0.7.10 peers in both directions. Design note: `docs/design/refused-topic-prune.md`.

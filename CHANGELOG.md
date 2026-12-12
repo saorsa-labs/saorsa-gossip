@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.11] - 2026-12-12
+
+No wire-format change: no new message kind, control op, capability bit or field. Interoperates with 0.7.10 peers in both directions. Design note: `docs/design/refused-topic-prune.md`.
+
+### Added
+
+- **`RefusedTopicFilter` and `PlumtreePubSub::set_refused_topic_filter`.** For a locally refused topic (never a registered ADR-013 legacy-compat topic), inbound `EAGER` is dropped before key-cache miss queuing, ML-DSA verification or `TopicState` creation, and the authenticated sender gets one existing Wave 2 wire `PRUNE(topic)` if it negotiated `CAP_WIRE_PRUNE_GRAFT`. The PRUNE is rate-limited to one per `(topic, peer)` per 10 s and at most 16 per peer per 10 s, with bounded per-peer state. Unmodified 0.7.10 senders already honour that PRUNE and demote the refusing peer from eager to lazy for the topic. Signed and unsigned `IHAVE`, `AntiEntropy`, `PRUNE`, `GRAFT` and `IDONTWANT` on refused topics are ignored before verification, so they create no `TopicState`, arm no GRAFT timers and trigger no `IWANT`. `IWANT` on a refused topic only serves locally originated cached messages (publish-without-subscribe custody) and never adds the requester to the topic's peer sets. Peers without `CAP_WIRE_PRUNE_GRAFT` and unauthenticated ingress get nothing new on the wire.
+- `Wave2StatsSnapshot::refused_topic_prune_sent` and `Wave2StatsSnapshot::refused_topic_dropped` counters (additive on the `#[non_exhaustive]` snapshot).
+
+### Fixed
+
+- **Retained-announce and late-local-offer IHAVEs no longer bypass the unsigned control path.** `retained_announce_work()` and `late_local_offer_keys()` work now goes out as unsigned `HopControlOp::IHave` control batches to peers that negotiated `CAP_UNSIGNED_CONTROL_V1`. A one-ID IHAVE drops from about 4-5 KB signed to under 128 B. Legacy peers and registered ADR-013 topics still get signed `IHAVE`s, and the v3/legacy ID partition is unchanged.
+- Signed `IHAVE` and `AntiEntropy` on a refused topic no longer verify signatures or allocate a phantom `TopicState` before the topic filter runs.
+
 ## [0.7.10] - 2026-12-04
 
 ### Changed

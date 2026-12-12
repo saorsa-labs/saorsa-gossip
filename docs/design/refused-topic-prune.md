@@ -1,4 +1,4 @@
-# Refused-topic PRUNE and sender-side IHAVE suppression (0.7.11)
+# Refused-topic PRUNE (0.7.11)
 
 Status: implemented in `saorsa-gossip-pubsub` 0.7.11. This is a design note, not
 an ADR. It records an operational invariant and an additive public API. There is
@@ -50,15 +50,18 @@ leaves a multi-peer topic with zero eager peers. It re-grafts the peer only if i
 has fewer than 6 eager peers. The refused EAGER stream stops, or drops to about
 1 frame per 10-30 s on small senders. Lazy IHAVEs continue at kbps scale.
 
-## Sender: remote-PRUNE IHAVE suppression (local only)
+## Sender: no IHAVE suppression after a wire PRUNE
 
-`TopicState::remote_prune_backoff` is set when a wire PRUNE demotes a peer, or
-when an existing lazy member sends a repeat PRUNE. While it is active the peer
-gets no lazy IHAVE (Wave 2 or signed), no late-offer IHAVE and no anti-entropy
-digest for that topic. The peer counts as handed off, so `pending_ihave` still
-drains for everyone else. An inbound `GRAFT` or `IWANT` from the peer clears the
-backoff at once. Expired or non-member entries are pruned during degree
-maintenance and churn cleanup. The rule applies to all topic priorities.
+A wire `PRUNE(topic)` is the same message whether a refusing peer sends it or a
+subscribed peer sends it to demote a duplicate-EAGER sender (Wave 2
+`should_send_wire_prune_for_duplicate_at`). The sender cannot tell the two apart
+without a wire change. Plumtree needs a demoted peer to stay a full lazy peer, so
+it keeps getting `IHAVE`s, late-offer `IHAVE`s and anti-entropy digests for
+lazy repair. The sender therefore only demotes eager -> lazy with the existing
+10 s `prune_backoff`, exactly as 0.7.10 does. A pre-release build that also withheld
+IHAVE/AE for 10 s after any PRUNE broke lazy repair for subscribers: the
+`wave2_efficiency_gate` delivery assertion failed in about 2 of 5 runs. A refusing 0.7.11
+peer still costs the sender only unsigned (~100 B) IHAVE ops, which it ignores.
 
 ## Unsigned retained / late IHAVE
 

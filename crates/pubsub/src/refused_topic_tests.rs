@@ -186,7 +186,7 @@ async fn refuse_and_capture_prune(
 }
 
 #[tokio::test]
-async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
+async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_but_keeps_lazy_ihave() {
     let now = Instant::now();
     let (s, s_tr, r, r_tr) = wave2_pair(now).await;
     let c = test_peer_id(0xc1);
@@ -228,7 +228,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
         assert!(!state.eager_peers.contains(&r.peer_id));
         assert!(state.lazy_peers.contains(&r.peer_id));
         assert!(state.prune_backoff.contains_key(&r.peer_id));
-        assert!(state.remote_prune_suppressed_at(r.peer_id, Instant::now()));
         assert!(state.eager_peers.contains(&c), "other eager peer untouched");
     }
 
@@ -245,9 +244,12 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
     s.drive_wave2_flush_at(Instant::now(), true, 1).await;
     let mut rotation = LateOfferRotation::default();
     flush_signed_ihaves(&s, &mut rotation).await;
+    // A wire PRUNE is indistinguishable from a Plumtree duplicate-demotion
+    // PRUNE, so the pruned peer stays a full lazy peer: it keeps receiving
+    // (cheap, unsigned) IHAVEs so lazy repair still works for subscribers.
     assert!(
-        topic_frames_to(&s_tr, r.peer_id, bus, s_before).is_empty(),
-        "no IHAVE to a peer inside its remote PRUNE backoff"
+        !topic_frames_to(&s_tr, r.peer_id, bus, s_before).is_empty(),
+        "a remotely pruned lazy peer must still receive IHAVE"
     );
     assert!(s
         .topics
@@ -300,46 +302,6 @@ async fn refused_topic_eager_prunes_sender_and_sender_stops_eager_and_ihave() {
             .all(|(to, _, _)| *to != s.peer_id),
         "refused IHAVE/AE must not trigger IWANT or any reply"
     );
-
-    let graft = control_batch::encode_control_batch(vec![control_batch::HopControlOp::Graft {
-        topic: bus,
-        msg_id: None,
-    }])
-    .expect("graft");
-    s.handle_authenticated_message(session(r.peer_id), graft)
-        .await
-        .expect("graft");
-    assert!(!s
-        .topics
-        .read_topic(&bus)
-        .await
-        .get(&bus)
-        .expect("topic")
-        .remote_prune_backoff
-        .contains_key(&r.peer_id));
-    {
-        let mut guard = s.topics.write_topic(&bus).await;
-        let state = guard.get_mut(&bus).expect("topic");
-        state
-            .remote_prune_backoff
-            .insert(r.peer_id, Instant::now() + DUPLICATE_PRUNE_BACKOFF);
-    }
-    let iwant = control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
-        topic: bus,
-        msg_ids: vec![[0x43; 32]],
-    }])
-    .expect("iwant");
-    s.handle_authenticated_message(session(r.peer_id), iwant)
-        .await
-        .expect("iwant");
-    assert!(!s
-        .topics
-        .read_topic(&bus)
-        .await
-        .get(&bus)
-        .expect("topic")
-        .remote_prune_backoff
-        .contains_key(&r.peer_id));
 }
 
 #[tokio::test]
@@ -366,7 +328,6 @@ async fn refused_topic_prune_leaves_other_topics_unaffected() {
             state.eager_peers.contains(&r.peer_id),
             "inbox mesh untouched"
         );
-        assert!(!state.remote_prune_backoff.contains_key(&r.peer_id));
     }
     let s_before = s_tr.sent_frames().len();
     s.publish(inbox, Bytes::from_static(b"dm"))
@@ -753,58 +714,6 @@ async fn refused_topic_prune_falls_back_to_signed_for_prune_only_peer() {
     let state = guard.get(&bus).expect("topic");
     assert!(!state.eager_peers.contains(&r.peer_id));
     assert!(state.lazy_peers.contains(&r.peer_id));
-    assert!(state.remote_prune_suppressed_at(r.peer_id, Instant::now()));
-}
-
-#[tokio::test]
-async fn refused_then_subscribed_peer_iwant_resumes_ihave() {
-    let now = Instant::now();
-    let (s, s_tr, r, r_tr) = wave2_pair(now).await;
-    let c = test_peer_id(0xc4);
-    let bus = TopicId::new([0xbb; 32]);
-    r.set_refused_topic_filter(Some(Arc::new(move |topic| *topic == bus)));
-    set_eager(&s, bus, &[r.peer_id, c]).await;
-    let prune = refuse_and_capture_prune(&s, &r, &r_tr, bus).await;
-    s.handle_authenticated_message(session(r.peer_id), prune)
-        .await
-        .expect("prune");
-
-    let before = s_tr.sent_frames().len();
-    s.publish(bus, Bytes::from_static(b"while-refused"))
-        .await
-        .expect("publish");
-    s.drive_wave2_flush_at(Instant::now(), true, 1).await;
-    assert!(topic_frames_to(&s_tr, r.peer_id, bus, before).is_empty());
-
-    r.set_refused_topic_filter(None);
-    let iwant = control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
-        topic: bus,
-        msg_ids: vec![[0x44; 32]],
-    }])
-    .expect("iwant");
-    s.handle_authenticated_message(session(r.peer_id), iwant)
-        .await
-        .expect("iwant");
-    assert!(!s
-        .topics
-        .read_topic(&bus)
-        .await
-        .get(&bus)
-        .expect("topic")
-        .remote_prune_suppressed_at(r.peer_id, Instant::now()));
-
-    let before = s_tr.sent_frames().len();
-    s.publish(bus, Bytes::from_static(b"after-subscribe"))
-        .await
-        .expect("publish");
-    s.drive_wave2_flush_at(Instant::now(), true, 2).await;
-    let ops = control_ops_to(&s_tr, r.peer_id, before);
-    assert!(
-        ops.iter().any(
-            |op| matches!(op, control_batch::HopControlOp::IHave { topic, .. } if *topic == bus)
-        ),
-        "lazy IHAVE to r resumes after its IWANT, got {ops:?}"
-    );
 }
 
 fn signed_ihave_ids_to(
@@ -1070,43 +979,4 @@ async fn refused_custody_iwant_for_unknown_id_does_not_touch_topic_state() {
     assert!(!state.lazy_peers.contains(&s.peer_id));
     assert!(!state.eager_peers.contains(&s.peer_id));
     assert!(topic_frames_to(&r_tr, s.peer_id, bus, before).is_empty());
-}
-
-#[tokio::test]
-async fn wave2_lazy_sample_excludes_remote_pruned_peers_before_cap() {
-    let (n, _tr) = node();
-    let mut state = n.new_topic_state();
-    let topic = TopicId::new([0xbf; 32]);
-    let now = Instant::now();
-    let suppressed: Vec<PeerId> = (0..45u8).map(|i| test_peer_id(0x40 + i)).collect();
-    let active: Vec<PeerId> = (0..5u8).map(|i| test_peer_id(0x90 + i)).collect();
-    for peer in suppressed.iter().chain(&active) {
-        state.lazy_peers.insert(*peer);
-    }
-    for peer in &suppressed {
-        state
-            .remote_prune_backoff
-            .insert(*peer, now + DUPLICATE_PRUNE_BACKOFF);
-    }
-    let remote_pruned = state.hand_off_remote_pruned_lazy_peers_at(&[[0x58; 32]], now);
-    assert_eq!(remote_pruned.len(), suppressed.len());
-
-    let active_set: HashSet<PeerId> = active.iter().copied().collect();
-    for tick in 0..64u64 {
-        let sampled: HashSet<PeerId> = state
-            .sample_lazy_peers_for_wave2(topic, tick, WAVE2_D_LAZY_CAP, &remote_pruned)
-            .into_iter()
-            .collect();
-        assert_eq!(sampled, active_set, "tick {tick}");
-    }
-
-    for i in 0..10u8 {
-        state.lazy_peers.insert(test_peer_id(0xa0 + i));
-    }
-    for tick in 0..64u64 {
-        let sampled =
-            state.sample_lazy_peers_for_wave2(topic, tick, WAVE2_D_LAZY_CAP, &remote_pruned);
-        assert_eq!(sampled.len(), WAVE2_D_LAZY_CAP);
-        assert!(sampled.iter().all(|peer| !remote_pruned.contains(peer)));
-    }
 }

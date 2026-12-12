@@ -4981,9 +4981,6 @@ struct TopicState {
     /// Wave 1 (#136): peers recently demoted on duplicate receipt are held out
     /// of eager re-graft until the deadline expires (`DUPLICATE_PRUNE_BACKOFF`).
     prune_backoff: HashMap<PeerId, Instant>,
-    /// Peers that sent us a wire `PRUNE` for this topic get no `IHAVE` or
-    /// anti-entropy digest until the deadline, or until they `GRAFT`/`IWANT`.
-    remote_prune_backoff: HashMap<PeerId, Instant>,
     /// Last score-driven eager replacement pass.
     last_opportunistic_graft: Option<Instant>,
     /// Local publishes whose eligible eager fan-out set was empty (issue
@@ -5343,7 +5340,6 @@ impl TopicState {
             last_activity: Instant::now(),
             peer_cooling: HashMap::new(),
             prune_backoff: HashMap::new(),
-            remote_prune_backoff: HashMap::new(),
             last_opportunistic_graft: None,
             zero_fanout_publishes: 0,
             last_zero_fanout_warn: None,
@@ -5693,24 +5689,14 @@ impl TopicState {
     /// Wave 2 (#137): deterministically sample up to `cap` (`D_lazy`) lazy
     /// peers for a Normal/Bulk IHAVE round so lazy advertisement traffic stays
     /// `O(D_lazy)` regardless of mesh size.
-    fn sample_lazy_peers_for_wave2(
-        &self,
-        topic: TopicId,
-        tick: u64,
-        cap: usize,
-        exclude: &HashSet<PeerId>,
-    ) -> Vec<PeerId> {
-        let eligible: Vec<PeerId> = self
+    fn sample_lazy_peers_for_wave2(&self, topic: TopicId, tick: u64, cap: usize) -> Vec<PeerId> {
+        if self.lazy_peers.len() <= cap {
+            return self.lazy_peers.iter().copied().collect();
+        }
+        let mut ranked: Vec<([u8; 32], PeerId)> = self
             .lazy_peers
             .iter()
             .copied()
-            .filter(|peer| !exclude.contains(peer))
-            .collect();
-        if eligible.len() <= cap {
-            return eligible;
-        }
-        let mut ranked: Vec<([u8; 32], PeerId)> = eligible
-            .into_iter()
             .map(|peer| {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"sg-wave2-dlazy");
@@ -5764,11 +5750,6 @@ impl TopicState {
 
     fn apply_wire_prune_at(&mut self, peer: PeerId, now: Instant) -> bool {
         if !self.eager_peers.contains(&peer) {
-            // Non-members are never added.
-            if self.lazy_peers.contains(&peer) {
-                self.remote_prune_backoff
-                    .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
-            }
             return false;
         }
         if self.eager_peers.len() <= 1 && !self.lazy_peers.is_empty() {
@@ -5789,15 +5770,11 @@ impl TopicState {
             self.prune_peer(peer);
             self.prune_backoff
                 .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
-            self.remote_prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
             let _ = self.graft_peer_at(replacement, now);
             return true;
         }
         if self.prune_peer(peer) {
             self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
-            self.remote_prune_backoff
                 .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
             true
         } else {
@@ -5977,34 +5954,6 @@ impl TopicState {
         for id in batch {
             self.ihave_advertised.entry(*id).or_default().insert(peer);
         }
-    }
-
-    fn remote_prune_suppressed_at(&self, peer: PeerId, now: Instant) -> bool {
-        self.remote_prune_backoff
-            .get(&peer)
-            .is_some_and(|until| *until > now)
-    }
-
-    /// Suppressed peers count as already handed `batch` so `pending_ihave`
-    /// still drains.
-    fn hand_off_remote_pruned_lazy_peers_at(
-        &mut self,
-        batch: &[MessageIdType],
-        now: Instant,
-    ) -> HashSet<PeerId> {
-        if self.remote_prune_backoff.is_empty() {
-            return HashSet::new();
-        }
-        let suppressed: HashSet<PeerId> = self
-            .lazy_peers
-            .iter()
-            .copied()
-            .filter(|peer| self.remote_prune_suppressed_at(*peer, now))
-            .collect();
-        for peer in &suppressed {
-            self.record_ihave_handoff(batch, *peer);
-        }
-        suppressed
     }
 
     /// Queue the withheld eager peers of a LazyForward verdict (#59) as
@@ -6526,8 +6475,6 @@ impl TopicState {
                 || state.recovery_probe_in_flight
         });
         self.prune_backoff
-            .retain(|peer, until| is_member(peer) && *until > now);
-        self.remote_prune_backoff
             .retain(|peer, until| is_member(peer) && *until > now);
     }
 
@@ -7236,7 +7183,6 @@ impl TopicState {
         self.drop_eager_reply_records_for_peer(peer);
         let cooling = self.peer_cooling.remove(&peer).is_some();
         self.prune_backoff.remove(&peer);
-        self.remote_prune_backoff.remove(&peer);
         NotConnectedEviction {
             eager,
             lazy,
@@ -7255,8 +7201,6 @@ impl TopicState {
             self.peer_cooling.remove(peer);
         }
         self.prune_backoff
-            .retain(|peer, _| connected_set.contains(peer));
-        self.remote_prune_backoff
             .retain(|peer, _| connected_set.contains(peer));
         removed
     }
@@ -7408,12 +7352,6 @@ impl TopicState {
 
     fn maintain_degree_at(&mut self, now: Instant) -> (usize, usize) {
         self.prune_backoff.retain(|_, until| *until > now);
-        {
-            let (eager, lazy) = (&self.eager_peers, &self.lazy_peers);
-            self.remote_prune_backoff.retain(|peer, until| {
-                *until > now && (eager.contains(peer) || lazy.contains(peer))
-            });
-        }
         let (mut pruned, mut grafted) = self.apply_preferred_eager_at(now);
 
         if self.eager_peers.len() > self.max_eager_degree {
@@ -13640,7 +13578,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if !local_origin_only {
             state.touch();
         }
-        state.remote_prune_backoff.remove(&from);
 
         let mut to_send = Vec::new();
         let mut requester_has_cached_message = false;
@@ -14368,7 +14305,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 );
                 return Ok(());
             }
-            state.remote_prune_backoff.remove(&from);
             let now = Instant::now();
             state.touch();
             Self::record_inbound_peer_activity_for_state(
@@ -15363,7 +15299,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         .copied()
                         .collect();
 
-                    let remote_pruned = state.hand_off_remote_pruned_lazy_peers_at(&batch, now);
                     let mut all_selected = state.stranded_ihave_targets_for(&batch);
                     for peer in state.lazy_withheld_targets_for(&batch) {
                         if !all_selected.contains(&peer) {
@@ -15371,30 +15306,16 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         }
                     }
                     let lazy_selected: Vec<PeerId> = if is_critical {
-                        state
-                            .lazy_peers
-                            .iter()
-                            .copied()
-                            .filter(|p| !remote_pruned.contains(p))
-                            .collect()
+                        state.lazy_peers.iter().copied().collect()
                     } else {
-                        state.sample_lazy_peers_for_wave2(
-                            topic_id,
-                            coalesce_tick,
-                            WAVE2_D_LAZY_CAP,
-                            &remote_pruned,
-                        )
+                        state.sample_lazy_peers_for_wave2(topic_id, coalesce_tick, WAVE2_D_LAZY_CAP)
                     };
                     let selected_set: HashSet<PeerId> = lazy_selected.iter().copied().collect();
                     let unsampled_wave2: Vec<PeerId> = state
                         .lazy_peers
                         .iter()
                         .copied()
-                        .filter(|p| {
-                            unsigned_peers.contains(p)
-                                && !selected_set.contains(p)
-                                && !remote_pruned.contains(p)
-                        })
+                        .filter(|p| unsigned_peers.contains(p) && !selected_set.contains(p))
                         .collect();
                     for peer in lazy_selected {
                         if !all_selected.contains(&peer) {
@@ -15402,10 +15323,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         }
                     }
                     if all_selected.is_empty() {
-                        if !remote_pruned.is_empty() && Self::all_ihave_targets_done(state, &batch)
-                        {
-                            state.consume_flushed_ihave_batch(&batch);
-                        }
                         continue;
                     }
 
@@ -16028,9 +15945,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 ihave_targets.push(peer);
                             }
                         }
-                        let remote_pruned = state.hand_off_remote_pruned_lazy_peers_at(&batch, now);
                         for peer in state.lazy_peers.iter().copied() {
-                            if !ihave_targets.contains(&peer) && !remote_pruned.contains(&peer) {
+                            if !ihave_targets.contains(&peer) {
                                 ihave_targets.push(peer);
                             }
                         }
@@ -16300,9 +16216,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     // so the window rotates instead of starving the tail of
                     // the iteration order.
                     for (&peer, &offer) in state.late_local_offers.iter() {
-                        if offer.next_attempt.is_some_and(|t| t > now)
-                            || state.remote_prune_suppressed_at(peer, now)
-                        {
+                        if offer.next_attempt.is_some_and(|t| t > now) {
                             continue;
                         }
                         let rank = LateOfferRank::of(
@@ -17690,13 +17604,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
 
                 // Collect all peers (eager + lazy) for random selection
-                let suppress_at = Instant::now();
                 let all_peers: Vec<PeerId> = state
                     .eager_peers
                     .iter()
                     .chain(state.lazy_peers.iter())
                     .copied()
-                    .filter(|peer| !state.remote_prune_suppressed_at(*peer, suppress_at))
                     .collect();
 
                 if all_peers.is_empty() {

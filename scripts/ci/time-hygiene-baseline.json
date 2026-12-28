@@ -1,0 +1,7 @@
+{
+  "test_sleep_real": 102,
+  "test_sleep_paused": 30,
+  "test_now": 292,
+  "test_ignore": 10,
+  "test_ignore_no_reason": 2
+}

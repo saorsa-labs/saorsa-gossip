@@ -97,6 +97,7 @@ fn all_tables_topic(index: usize) -> TopicState {
     state.record_replay_dropped_id(msg_id, false);
     state.record_v3_seen_id(msg_id, false, now);
     state.exclude_peer_from_ihave(msg_id, peer, now);
+    state.record_graft_sent(msg_id, peer, now);
     assert!(state.claim_idontwant_emit(msg_id, now));
     state.record_peer_dont_want(peer, msg_id, now);
     assert!(state.allow_duplicate_from_peer(peer, now));
@@ -107,6 +108,7 @@ fn all_tables_topic(index: usize) -> TopicState {
     assert_eq!(state.replay_dropped_ids.len(), 1);
     assert_eq!(len_and_cap(&state.v3_seen_ids).0, 1);
     assert_eq!(len_and_cap(&state.ihave_excluded_peers).0, 1);
+    assert_eq!(len_and_cap(&state.recent_graft_sent).0, 1);
     assert_eq!(len_and_cap(&state.sent_idontwant).0, 1);
     assert_eq!(len_and_cap(&state.peer_dont_want).0, 1);
     assert_eq!(len_and_cap(&state.signer_dup_buckets).0, 1);
@@ -187,6 +189,7 @@ fn sparse_lazy_tables_keep_their_caps() {
     }
     for index in 0..=MAX_PENDING_IHAVE {
         state.exclude_peer_from_ihave(id(index), peer, now);
+        state.record_graft_sent(id(index), peer, now);
     }
     for index in 0..=MAX_IDONTWANT_ENTRIES_PER_TOPIC {
         assert!(state.claim_idontwant_emit(id(index), now));
@@ -205,6 +208,10 @@ fn sparse_lazy_tables_keep_their_caps() {
     assert_eq!(
         len_and_cap(&state.ihave_excluded_peers),
         full(MAX_PENDING_IHAVE)
+    );
+    assert_eq!(
+        len_and_cap(&state.recent_graft_sent),
+        full(MAX_IHAVE_BATCH_SIZE)
     );
     assert_eq!(
         len_and_cap(&state.sent_idontwant),

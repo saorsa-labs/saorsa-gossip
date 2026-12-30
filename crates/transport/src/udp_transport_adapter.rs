@@ -1282,6 +1282,19 @@ impl GossipTransport for UdpTransportAdapter {
             .collect()
     }
 
+    fn peer_rtt(&self, peer: GossipPeerId) -> Option<Duration> {
+        let ant_peer = gossip_peer_id_to_ant(&peer);
+        let connection = self
+            .node
+            .inner_endpoint()
+            .get_quic_connection(&ant_peer)
+            .ok()??;
+        if connection.close_reason().is_some() {
+            return None;
+        }
+        Some(connection.rtt())
+    }
+
     fn local_peer_id(&self) -> GossipPeerId {
         self.gossip_peer_id
     }
@@ -2241,6 +2254,40 @@ mod tests {
         assert!(task.await.unwrap().is_err());
         GossipTransport::close(sender.as_ref()).await.unwrap();
         assert!(sender.authenticated_session(peer).is_none());
+        GossipTransport::close(&receiver).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_rtt_reports_live_quic_srtt_and_clears_on_close() {
+        let receiver = UdpTransportAdapter::new("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let sender = UdpTransportAdapter::new("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let peer = receiver.peer_id();
+        assert_eq!(
+            GossipTransport::peer_rtt(&sender, peer),
+            None,
+            "unconnected peer must report no transport RTT"
+        );
+        let listen_port = receiver.node().local_addr().unwrap().port();
+        let dial_addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), listen_port);
+        GossipTransport::dial(&sender, peer, dial_addr)
+            .await
+            .unwrap();
+        let rtt = GossipTransport::peer_rtt(&sender, peer)
+            .expect("live QUIC connection must report smoothed RTT");
+        assert!(
+            rtt > Duration::ZERO && rtt < Duration::from_secs(5),
+            "expected finite positive loopback QUIC SRTT, got {rtt:?}"
+        );
+        GossipTransport::close(&sender).await.unwrap();
+        assert_eq!(
+            GossipTransport::peer_rtt(&sender, peer),
+            None,
+            "closed connection must clear transport RTT"
+        );
         GossipTransport::close(&receiver).await.unwrap();
     }
 

@@ -29,7 +29,9 @@
 //! - A `Dead` verdict from the SWIM oracle escalates the current
 //!   cooldown immediately (2× the current value, capped at max).
 
-use std::collections::HashMap;
+use lru::LruCache;
+use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -75,24 +77,88 @@ pub const PER_PEER_RTT_SAMPLE_CAP: usize = 32;
 /// step change in ~5 samples).
 pub const PER_PEER_RTT_EWMA_ALPHA: f64 = 0.20;
 
-/// Per-peer sliding-window p95 tracker for observed send durations.
+/// Minimum primary PlumTree GRAFT timer delay (LAN / low-RTT floor).
+pub(crate) const GRAFT_PRIMARY_DELAY_MIN: Duration = Duration::from_millis(80);
+
+/// Maximum primary PlumTree GRAFT timer delay (high-RTT / congestion ceiling).
+pub(crate) const GRAFT_PRIMARY_DELAY_MAX: Duration = Duration::from_secs(1);
+
+/// Fallback primary PlumTree GRAFT timer delay when a peer's SRTT is unknown.
+pub(crate) const GRAFT_PRIMARY_DELAY_DEFAULT: Duration = Duration::from_millis(250);
+
+/// Minimum fallback PlumTree GRAFT timer delay after a primary GRAFT fires.
+/// Keeps LAN / low-RTT fallback above the 80 ms primary floor while WAN peers
+/// scale up to `max(primary_delay, GRAFT_FALLBACK_DELAY_MIN)`.
+pub(crate) const GRAFT_FALLBACK_DELAY_MIN: Duration = Duration::from_millis(120);
+
+/// Maximum number of peers retained in [`PerPeerRttTracker`]. Bounds memory
+/// strictly under peer churn while staying well above live mesh sizes.
+pub(crate) const PER_PEER_RTT_MAX_PEERS: usize = 4_096;
+
+/// Staleness TTL for cached transport SRTT samples. Refreshing from the live
+/// transport updates the timestamp; stale samples expire back to the 250 ms
+/// default rather than pinning an outdated path RTT.
+pub(crate) const PEER_SRTT_TTL: Duration = Duration::from_secs(60);
+
+/// Compute the RTT-aware primary PlumTree GRAFT timer delay:
+/// `clamp(1.5 * SRTT + flush_interval, 80ms, 1s)`.
+///
+/// Falls back to [`GRAFT_PRIMARY_DELAY_DEFAULT`] (clamped to
+/// `[GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX]`) when `srtt` is `None`.
+#[must_use]
+pub(crate) fn compute_graft_primary_delay(
+    srtt: Option<Duration>,
+    flush_interval: Duration,
+) -> Duration {
+    let Some(srtt) = srtt else {
+        return GRAFT_PRIMARY_DELAY_DEFAULT.clamp(GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX);
+    };
+    let scaled = srtt.saturating_add(srtt / 2).saturating_add(flush_interval);
+    scaled.clamp(GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX)
+}
+
+/// Compute the RTT-aware fallback PlumTree GRAFT timer delay after emitting a
+/// GRAFT to a peer: `max(compute_graft_primary_delay(srtt, flush_interval), 120ms)`.
+///
+/// Ensures the fallback timer waits at least one full primary RTT window (and
+/// never less than 120 ms) before falling back to the next advertiser, so a
+/// fallback GRAFT does not fire before the primary GRAFT reply can return.
+#[must_use]
+pub(crate) fn compute_graft_fallback_delay(
+    srtt: Option<Duration>,
+    flush_interval: Duration,
+) -> Duration {
+    compute_graft_primary_delay(srtt, flush_interval).max(GRAFT_FALLBACK_DELAY_MIN)
+}
+
+/// Per-peer sliding-window p95 tracker for observed send durations, plus a
+/// bounded cache of live transport SRTT samples for GRAFT timer sizing.
 ///
 /// Maintains a ring buffer of the last `PER_PEER_RTT_SAMPLE_CAP`
 /// samples per peer and computes p95 on demand. Also exposes an EWMA
 /// mean for diagnostics (separate from the timeout calculation, which
-/// uses p95 only).
-#[derive(Debug, Default)]
+/// uses p95 only). Transport SRTT samples are kept strictly separate from
+/// fire-and-forget send durations so fast local enqueues never collapse
+/// WAN GRAFT timers to the 80 ms floor.
+#[derive(Debug)]
 pub struct PerPeerRttTracker {
-    inner: Mutex<HashMap<PeerId, PerPeerRttEntry>>,
+    inner: Mutex<LruCache<PeerId, PerPeerRttEntry>>,
 }
 
-/// One peer's sample buffer + EWMA mean.
+impl Default for PerPeerRttTracker {
+    fn default() -> Self {
+        Self::with_max_peers(PER_PEER_RTT_MAX_PEERS)
+    }
+}
+
+/// One peer's sample buffer + EWMA mean + optional timestamped transport SRTT.
 #[derive(Debug, Clone)]
 struct PerPeerRttEntry {
     ring: [u32; PER_PEER_RTT_SAMPLE_CAP],
     next: usize,
     filled: usize,
     ewma_ms: f64,
+    explicit_srtt: Option<(Duration, Instant)>,
     last_sample_at: Option<Instant>,
 }
 
@@ -103,6 +169,7 @@ impl Default for PerPeerRttEntry {
             next: 0,
             filled: 0,
             ewma_ms: 0.0,
+            explicit_srtt: None,
             last_sample_at: None,
         }
     }
@@ -139,22 +206,174 @@ impl PerPeerRttEntry {
 }
 
 impl PerPeerRttTracker {
-    /// Construct an empty tracker.
+    /// Construct an empty tracker bounded at 4,096 peers (least recently used
+    /// peers are evicted first).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Construct a bounded tracker with an explicit maximum peer capacity.
+    #[must_use]
+    pub(crate) fn with_max_peers(max_peers: usize) -> Self {
+        let cap = NonZeroUsize::new(max_peers.max(1)).unwrap_or(NonZeroUsize::MIN);
+        Self {
+            inner: Mutex::new(LruCache::sparse(cap)),
+        }
+    }
+
     /// Record one observed send-duration sample for `peer`.
     pub fn record(&self, peer: PeerId, observed: Duration) {
+        self.record_at(peer, observed, Instant::now());
+    }
+
+    pub(crate) fn record_at(&self, peer: PeerId, observed: Duration, now: Instant) {
         let observed_ms =
             u32::try_from(observed.as_millis().min(u128::from(u32::MAX))).unwrap_or(u32::MAX);
-        let now = Instant::now();
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.entry(peer).or_default().record(observed_ms, now);
+        if let Some(entry) = guard.get_mut(&peer) {
+            entry.record(observed_ms, now);
+        } else {
+            let mut entry = PerPeerRttEntry::default();
+            entry.record(observed_ms, now);
+            guard.put(peer, entry);
+        }
+    }
+
+    /// Record an authoritative transport SRTT for `peer` at `now` without
+    /// perturbing the send-duration p95 ring buffer used by
+    /// [`Self::adaptive_timeout`].
+    pub(crate) fn set_srtt_at(&self, peer: PeerId, srtt: Duration, now: Instant) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.get_mut(&peer) {
+            entry.explicit_srtt = Some((srtt, now));
+        } else {
+            let entry = PerPeerRttEntry {
+                explicit_srtt: Some((srtt, now)),
+                ..PerPeerRttEntry::default()
+            };
+            guard.put(peer, entry);
+        }
+    }
+
+    /// Clear any cached transport SRTT for `peer` (e.g., on disconnect or
+    /// when the transport no longer reports a live RTT). Drops the peer's
+    /// slot if it holds no send-duration samples.
+    pub(crate) fn clear_srtt(&self, peer: &PeerId) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let remove_empty = match guard.peek_mut(peer) {
+            Some(entry) => {
+                entry.explicit_srtt = None;
+                entry.filled == 0
+            }
+            None => false,
+        };
+        if remove_empty {
+            guard.pop(peer);
+        }
+    }
+
+    /// Clear cached transport SRTT for peers that are no longer in `connected`
+    /// (and drop SRTT-only slots). Send-duration history is kept so a brief
+    /// flap does not reset [`Self::adaptive_timeout`] to its cold default.
+    pub(crate) fn retain_connected(&self, connected: &HashSet<PeerId>) {
+        self.clear_srtt_where(|peer, _| !connected.contains(peer));
+    }
+
+    /// Clear expired transport SRTT entries (and drop SRTT-only slots).
+    pub(crate) fn prune_expired_srtt_at(&self, now: Instant) {
+        self.clear_srtt_where(|_, at| now.saturating_duration_since(at) >= PEER_SRTT_TTL);
+    }
+
+    fn clear_srtt_where(&self, is_stale: impl Fn(&PeerId, Instant) -> bool) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut empty_peers = Vec::new();
+        for (peer, entry) in guard.iter_mut() {
+            if entry
+                .explicit_srtt
+                .is_some_and(|(_, observed_at)| is_stale(peer, observed_at))
+            {
+                entry.explicit_srtt = None;
+                if entry.filled == 0 {
+                    empty_peers.push(*peer);
+                }
+            }
+        }
+        for peer in empty_peers {
+            guard.pop(&peer);
+        }
+    }
+
+    /// Current authoritative transport SRTT for `peer` at `now`, if present
+    /// and within [`PEER_SRTT_TTL`].
+    ///
+    /// Never falls back to `ewma_ms` (local fire-and-forget send enqueue
+    /// duration), so unknown-RTT peers receive [`GRAFT_PRIMARY_DELAY_DEFAULT`]
+    /// rather than collapsing to the 80 ms floor.
+    #[must_use]
+    pub(crate) fn srtt_at(&self, peer: &PeerId, now: Instant) -> Option<Duration> {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let remove_empty = {
+            let entry = guard.peek_mut(peer)?;
+            let (srtt, observed_at) = entry.explicit_srtt?;
+            if now.saturating_duration_since(observed_at) < PEER_SRTT_TTL {
+                return Some(srtt);
+            }
+            entry.explicit_srtt = None;
+            entry.filled == 0
+        };
+        if remove_empty {
+            guard.pop(peer);
+        }
+        None
+    }
+
+    /// Compute the RTT-aware primary PlumTree GRAFT timer delay for `peer`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn graft_primary_delay_at(
+        &self,
+        peer: &PeerId,
+        flush_interval: Duration,
+        now: Instant,
+    ) -> Duration {
+        compute_graft_primary_delay(self.srtt_at(peer, now), flush_interval)
+    }
+
+    /// Compute the RTT-aware fallback PlumTree GRAFT timer delay for `peer`.
+    #[must_use]
+    pub(crate) fn graft_fallback_delay_at(
+        &self,
+        peer: &PeerId,
+        flush_interval: Duration,
+        now: Instant,
+    ) -> Duration {
+        compute_graft_fallback_delay(self.srtt_at(peer, now), flush_interval)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn peer_count(&self) -> usize {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.len()
     }
 
     /// Current EWMA mean in milliseconds for `peer` (diagnostic), or
@@ -165,7 +384,9 @@ impl PerPeerRttTracker {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.get(peer).map(|e| e.ewma_ms)
+        guard
+            .peek(peer)
+            .and_then(|e| (e.filled > 0).then_some(e.ewma_ms))
     }
 
     /// Current sliding-window p95 in milliseconds for `peer`, or
@@ -176,7 +397,7 @@ impl PerPeerRttTracker {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.get(peer).and_then(|e| e.p95_ms())
+        guard.peek(peer).and_then(|e| e.p95_ms())
     }
 
     /// Sample count for `peer`. Caps at `PER_PEER_RTT_SAMPLE_CAP`
@@ -189,7 +410,7 @@ impl PerPeerRttTracker {
         };
         // SAFETY: filled is bounded by PER_PEER_RTT_SAMPLE_CAP (32),
         // always fits in u32.
-        guard.get(peer).map_or(0, |e| e.filled as u32)
+        guard.peek(peer).map_or(0, |e| e.filled as u32)
     }
 
     /// Compute the adaptive per-peer send timeout from observed p95.
@@ -589,11 +810,212 @@ mod tests {
         assert_eq!(dead, cfg.max, "dead escalation honours cap");
     }
 
+    fn test_epoch() -> Instant {
+        Instant::now()
+    }
+
     #[test]
     fn rtt_tracker_unknown_peer_returns_none_and_zero() {
         let t: PerPeerRttTracker = PerPeerRttTracker::new();
+        let now = test_epoch();
         assert!(t.ewma_ms(&p(123)).is_none());
         assert!(t.p95_ms(&p(123)).is_none());
+        assert!(t.srtt_at(&p(123), now).is_none());
         assert_eq!(t.sample_count(&p(123)), 0);
+    }
+
+    #[test]
+    fn graft_primary_delay_clamps_low_srtt_to_80ms() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::from_millis(5)), flush),
+            GRAFT_PRIMARY_DELAY_MIN
+        );
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::ZERO), Duration::ZERO),
+            GRAFT_PRIMARY_DELAY_MIN
+        );
+    }
+
+    #[test]
+    fn graft_primary_delay_scales_linearly_for_moderate_srtt() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::from_millis(200)), flush),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_graft_primary_delay(
+                Some(Duration::from_millis(200)),
+                Duration::from_millis(100)
+            ),
+            Duration::from_millis(400)
+        );
+    }
+
+    #[test]
+    fn graft_primary_delay_clamps_high_srtt_to_1s() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::from_millis(1_000)), flush),
+            GRAFT_PRIMARY_DELAY_MAX
+        );
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::MAX), Duration::MAX),
+            GRAFT_PRIMARY_DELAY_MAX
+        );
+    }
+
+    #[test]
+    fn graft_primary_delay_unknown_srtt_falls_back_within_bounds() {
+        let delay = compute_graft_primary_delay(None, Duration::from_millis(20));
+        assert_eq!(delay, GRAFT_PRIMARY_DELAY_DEFAULT);
+        assert!(delay >= GRAFT_PRIMARY_DELAY_MIN);
+        assert!(delay <= GRAFT_PRIMARY_DELAY_MAX);
+    }
+
+    #[test]
+    fn graft_fallback_delay_waits_at_least_primary_window_and_120ms_floor() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_fallback_delay(Some(Duration::from_millis(5)), flush),
+            GRAFT_FALLBACK_DELAY_MIN
+        );
+        assert_eq!(
+            compute_graft_fallback_delay(Some(Duration::from_millis(50)), flush),
+            GRAFT_FALLBACK_DELAY_MIN
+        );
+        assert_eq!(
+            compute_graft_fallback_delay(Some(Duration::from_millis(200)), flush),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_graft_fallback_delay(Some(Duration::from_millis(300)), flush),
+            Duration::from_millis(470)
+        );
+        assert_eq!(
+            compute_graft_fallback_delay(Some(Duration::from_millis(1_000)), flush),
+            GRAFT_PRIMARY_DELAY_MAX
+        );
+        assert_eq!(
+            compute_graft_fallback_delay(None, flush),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
+    }
+
+    #[test]
+    fn tracker_fast_local_send_samples_never_collapse_srtt_to_80ms() {
+        let t = PerPeerRttTracker::new();
+        let now = test_epoch();
+        let peer = p(77);
+        let flush = Duration::from_millis(20);
+
+        assert_eq!(
+            t.graft_primary_delay_at(&peer, flush, now),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
+
+        // Fast local fire-and-forget send enqueues (1 ms) must NOT be treated
+        // as transport SRTT or collapse primary/fallback delays to 80 ms.
+        for _ in 0..10 {
+            t.record_at(peer, Duration::from_millis(1), now);
+        }
+        assert_eq!(t.srtt_at(&peer, now), None);
+        assert_eq!(
+            t.graft_primary_delay_at(&peer, flush, now),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
+        assert_eq!(
+            t.graft_fallback_delay_at(&peer, flush, now),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
+        assert_eq!(t.sample_count(&peer), 10);
+
+        // Real transport SRTT takes effect without disturbing send-duration stats.
+        let srtt_only = p(78);
+        t.set_srtt_at(srtt_only, Duration::from_millis(200), now);
+        assert_eq!(t.srtt_at(&srtt_only, now), Some(Duration::from_millis(200)));
+        assert_eq!(t.ewma_ms(&srtt_only), None);
+        assert_eq!(t.p95_ms(&srtt_only), None);
+        assert_eq!(t.sample_count(&srtt_only), 0);
+        assert_eq!(
+            t.graft_primary_delay_at(&srtt_only, flush, now),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            t.graft_fallback_delay_at(&srtt_only, flush, now),
+            Duration::from_millis(320)
+        );
+
+        // Fast sends alongside a real 200 ms transport SRTT never pull it down.
+        t.record_at(srtt_only, Duration::from_millis(1), now);
+        assert_eq!(t.srtt_at(&srtt_only, now), Some(Duration::from_millis(200)));
+        assert_eq!(
+            t.graft_primary_delay_at(&srtt_only, flush, now),
+            Duration::from_millis(320)
+        );
+    }
+
+    #[test]
+    fn tracker_srtt_is_bounded_refreshes_on_path_change_and_clears_on_disconnect() {
+        let t = PerPeerRttTracker::with_max_peers(4);
+        let t0 = test_epoch();
+        let flush = Duration::from_millis(20);
+
+        // Bounding: inserting 16 peers evicts LRU entries and caps at 4.
+        for seed in 1u8..=16 {
+            t.set_srtt_at(p(seed), Duration::from_millis(100 + u64::from(seed)), t0);
+        }
+        assert_eq!(t.peer_count(), 4);
+        assert_eq!(t.srtt_at(&p(1), t0), None);
+        assert_eq!(t.srtt_at(&p(16), t0), Some(Duration::from_millis(116)));
+
+        // Path change refresh overwrites prior SRTT and resets TTL.
+        let t_mid = t0 + Duration::from_secs(30);
+        t.set_srtt_at(p(16), Duration::from_millis(300), t_mid);
+        assert_eq!(t.srtt_at(&p(16), t_mid), Some(Duration::from_millis(300)));
+        assert_eq!(
+            t.graft_primary_delay_at(&p(16), flush, t_mid),
+            Duration::from_millis(470)
+        );
+
+        // TTL expiry clears stale SRTT and reclaims SRTT-only slot.
+        let t_expired = t_mid + PEER_SRTT_TTL;
+        assert_eq!(t.srtt_at(&p(16), t_expired), None);
+        assert_eq!(
+            t.graft_primary_delay_at(&p(16), flush, t_expired),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
+        assert_eq!(t.peer_count(), 3);
+
+        // Disconnect pruning drops all non-connected SRTT-only peers.
+        let keep: HashSet<PeerId> = [p(15)].into_iter().collect();
+        t.retain_connected(&keep);
+        assert_eq!(t.peer_count(), 1);
+        assert_eq!(t.srtt_at(&p(15), t0), Some(Duration::from_millis(115)));
+        assert_eq!(t.srtt_at(&p(14), t0), None);
+
+        // Explicit clear drops SRTT-only slot immediately.
+        t.clear_srtt(&p(15));
+        assert_eq!(t.srtt_at(&p(15), t0), None);
+        assert_eq!(t.peer_count(), 0);
+    }
+
+    #[test]
+    fn disconnect_clears_srtt_but_keeps_adaptive_timeout_history() {
+        let t = PerPeerRttTracker::new();
+        let now = test_epoch();
+        let cold = Duration::from_secs(4);
+        // A slow peer has earned the 10 s ceiling (2.5 * 4 s p95).
+        t.record_at(p(1), Duration::from_secs(4), now);
+        t.set_srtt_at(p(1), Duration::from_millis(300), now);
+        assert_eq!(t.adaptive_timeout(&p(1), cold), PER_PEER_TIMEOUT_CEILING);
+
+        t.retain_connected(&HashSet::new());
+
+        assert_eq!(t.srtt_at(&p(1), now), None);
+        assert_eq!(t.sample_count(&p(1)), 1);
+        // Before: 4 s cold default.
+        assert_eq!(t.adaptive_timeout(&p(1), cold), PER_PEER_TIMEOUT_CEILING);
     }
 }

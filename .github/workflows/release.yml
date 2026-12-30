@@ -21,7 +21,7 @@ jobs:
     steps:
       - name: Verify crates.io credential
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: test -n "$CARGO_REGISTRY_TOKEN"
 
       - uses: actions/checkout@v4
@@ -211,7 +211,7 @@ jobs:
 
       - name: Publish crates (in dependency order)
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           # Publish each crate in dependency order. A rerun may encounter a
           # crate version this same release already published; every other

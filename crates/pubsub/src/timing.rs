@@ -75,6 +75,29 @@ pub const PER_PEER_RTT_SAMPLE_CAP: usize = 32;
 /// step change in ~5 samples).
 pub const PER_PEER_RTT_EWMA_ALPHA: f64 = 0.20;
 
+/// Minimum primary PlumTree GRAFT timer delay (LAN / low-RTT floor).
+pub const GRAFT_PRIMARY_DELAY_MIN: Duration = Duration::from_millis(80);
+
+/// Maximum primary PlumTree GRAFT timer delay (high-RTT / congestion ceiling).
+pub const GRAFT_PRIMARY_DELAY_MAX: Duration = Duration::from_secs(1);
+
+/// Fallback primary PlumTree GRAFT timer delay when a peer's SRTT is unknown.
+pub const GRAFT_PRIMARY_DELAY_DEFAULT: Duration = Duration::from_millis(250);
+
+/// Compute the RTT-aware primary PlumTree GRAFT timer delay:
+/// `clamp(1.5 * SRTT + flush_interval, 80ms, 1s)`.
+///
+/// Falls back to [`GRAFT_PRIMARY_DELAY_DEFAULT`] (clamped to
+/// `[GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX]`) when `srtt` is `None`.
+#[must_use]
+pub fn compute_graft_primary_delay(srtt: Option<Duration>, flush_interval: Duration) -> Duration {
+    let Some(srtt) = srtt else {
+        return GRAFT_PRIMARY_DELAY_DEFAULT.clamp(GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX);
+    };
+    let scaled = srtt.saturating_add(srtt / 2).saturating_add(flush_interval);
+    scaled.clamp(GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX)
+}
+
 /// Per-peer sliding-window p95 tracker for observed send durations.
 ///
 /// Maintains a ring buffer of the last `PER_PEER_RTT_SAMPLE_CAP`
@@ -86,13 +109,14 @@ pub struct PerPeerRttTracker {
     inner: Mutex<HashMap<PeerId, PerPeerRttEntry>>,
 }
 
-/// One peer's sample buffer + EWMA mean.
+/// One peer's sample buffer + EWMA mean + optional explicit transport SRTT.
 #[derive(Debug, Clone)]
 struct PerPeerRttEntry {
     ring: [u32; PER_PEER_RTT_SAMPLE_CAP],
     next: usize,
     filled: usize,
     ewma_ms: f64,
+    explicit_srtt: Option<Duration>,
     last_sample_at: Option<Instant>,
 }
 
@@ -103,6 +127,7 @@ impl Default for PerPeerRttEntry {
             next: 0,
             filled: 0,
             ewma_ms: 0.0,
+            explicit_srtt: None,
             last_sample_at: None,
         }
     }
@@ -157,6 +182,41 @@ impl PerPeerRttTracker {
         guard.entry(peer).or_default().record(observed_ms, now);
     }
 
+    /// Record an authoritative transport SRTT for `peer` without perturbing
+    /// the send-duration p95 ring buffer used by [`Self::adaptive_timeout`].
+    pub fn set_srtt(&self, peer: PeerId, srtt: Duration) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.entry(peer).or_default().explicit_srtt = Some(srtt);
+    }
+
+    /// Current smoothed RTT for `peer`: prefers the explicit transport SRTT
+    /// when set, falling back to the observed send-duration EWMA, or `None`
+    /// when no RTT information is available.
+    #[must_use]
+    pub fn srtt(&self, peer: &PeerId) -> Option<Duration> {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = guard.get(peer)?;
+        if let Some(srtt) = entry.explicit_srtt {
+            return Some(srtt);
+        }
+        if entry.filled == 0 || !entry.ewma_ms.is_finite() || entry.ewma_ms < 0.0 {
+            return None;
+        }
+        Some(Duration::from_millis(entry.ewma_ms.round() as u64))
+    }
+
+    /// Compute the RTT-aware primary PlumTree GRAFT timer delay for `peer`.
+    #[must_use]
+    pub fn graft_primary_delay(&self, peer: &PeerId, flush_interval: Duration) -> Duration {
+        compute_graft_primary_delay(self.srtt(peer), flush_interval)
+    }
+
     /// Current EWMA mean in milliseconds for `peer` (diagnostic), or
     /// `None` if no sample has been recorded.
     #[must_use]
@@ -165,7 +225,9 @@ impl PerPeerRttTracker {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        guard.get(peer).map(|e| e.ewma_ms)
+        guard
+            .get(peer)
+            .and_then(|e| (e.filled > 0).then_some(e.ewma_ms))
     }
 
     /// Current sliding-window p95 in milliseconds for `peer`, or
@@ -594,6 +656,91 @@ mod tests {
         let t: PerPeerRttTracker = PerPeerRttTracker::new();
         assert!(t.ewma_ms(&p(123)).is_none());
         assert!(t.p95_ms(&p(123)).is_none());
+        assert!(t.srtt(&p(123)).is_none());
         assert_eq!(t.sample_count(&p(123)), 0);
+    }
+
+    #[test]
+    fn graft_primary_delay_clamps_low_srtt_to_80ms() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::from_millis(5)), flush),
+            GRAFT_PRIMARY_DELAY_MIN
+        );
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::ZERO), Duration::ZERO),
+            GRAFT_PRIMARY_DELAY_MIN
+        );
+    }
+
+    #[test]
+    fn graft_primary_delay_scales_linearly_for_moderate_srtt() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::from_millis(200)), flush),
+            Duration::from_millis(320)
+        );
+        assert_eq!(
+            compute_graft_primary_delay(
+                Some(Duration::from_millis(200)),
+                Duration::from_millis(100)
+            ),
+            Duration::from_millis(400)
+        );
+    }
+
+    #[test]
+    fn graft_primary_delay_clamps_high_srtt_to_1s() {
+        let flush = Duration::from_millis(20);
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::from_millis(1_000)), flush),
+            GRAFT_PRIMARY_DELAY_MAX
+        );
+        assert_eq!(
+            compute_graft_primary_delay(Some(Duration::MAX), Duration::MAX),
+            GRAFT_PRIMARY_DELAY_MAX
+        );
+    }
+
+    #[test]
+    fn graft_primary_delay_unknown_srtt_falls_back_within_bounds() {
+        let delay = compute_graft_primary_delay(None, Duration::from_millis(20));
+        assert_eq!(delay, GRAFT_PRIMARY_DELAY_DEFAULT);
+        assert!(delay >= GRAFT_PRIMARY_DELAY_MIN);
+        assert!(delay <= GRAFT_PRIMARY_DELAY_MAX);
+    }
+
+    #[test]
+    fn tracker_srtt_prefers_explicit_without_disturbing_p95_or_ewma() {
+        let t = PerPeerRttTracker::new();
+        let peer = p(77);
+        let flush = Duration::from_millis(20);
+
+        assert_eq!(
+            t.graft_primary_delay(&peer, flush),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
+
+        t.set_srtt(peer, Duration::from_millis(200));
+        assert_eq!(t.srtt(&peer), Some(Duration::from_millis(200)));
+        assert_eq!(t.ewma_ms(&peer), None);
+        assert_eq!(t.p95_ms(&peer), None);
+        assert_eq!(t.sample_count(&peer), 0);
+        assert_eq!(
+            t.graft_primary_delay(&peer, flush),
+            Duration::from_millis(320)
+        );
+
+        t.record(peer, Duration::from_millis(5));
+        assert_eq!(t.srtt(&peer), Some(Duration::from_millis(200)));
+        assert_eq!(t.sample_count(&peer), 1);
+
+        let ewma_only = p(78);
+        t.record(ewma_only, Duration::from_millis(200));
+        assert_eq!(t.srtt(&ewma_only), Some(Duration::from_millis(200)));
+        assert_eq!(
+            t.graft_primary_delay(&ewma_only, flush),
+            Duration::from_millis(320)
+        );
     }
 }

@@ -365,6 +365,16 @@ pub trait GossipTransport: Send + Sync {
         Vec::new()
     }
 
+    /// Current transport-level smoothed RTT estimate for `peer`, if a live
+    /// connection exists and the transport tracks path RTT.
+    ///
+    /// Returns `None` by default so transports without path RTT telemetry fall
+    /// back cleanly to the default GRAFT delay.
+    #[doc(hidden)]
+    fn peer_rtt(&self, _peer: PeerId) -> Option<std::time::Duration> {
+        None
+    }
+
     /// Returns the local peer ID for this transport.
     fn local_peer_id(&self) -> PeerId;
 }
@@ -427,6 +437,10 @@ impl<T: GossipTransport + ?Sized> GossipTransport for std::sync::Arc<T> {
 
     async fn connected_peer_ids(&self) -> Vec<PeerId> {
         (**self).connected_peer_ids().await
+    }
+
+    fn peer_rtt(&self, peer: PeerId) -> Option<std::time::Duration> {
+        (**self).peer_rtt(peer)
     }
 
     fn local_peer_id(&self) -> PeerId {
@@ -512,6 +526,9 @@ mod tests {
             0,
             "receive projection must not look up a post-dequeue session"
         );
+        let peer = PeerId::new([1; 32]);
+        assert_eq!(GossipTransport::peer_rtt(legacy.as_ref(), peer), None);
+        assert_eq!(GossipTransport::peer_rtt(&legacy, peer), None);
     }
 
     #[test]

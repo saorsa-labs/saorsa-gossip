@@ -34,6 +34,8 @@ mod single_sig;
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod single_sig_tests;
 pub mod timing;
+#[cfg(test)]
+mod topic_memory_tests;
 
 pub use key_cache::KeyCacheSnapshot;
 pub use single_sig::{InnerSignatureValidator, InnerVerdict, SingleSigStatsSnapshot};
@@ -4192,7 +4194,9 @@ struct BoundedMessageCache {
 impl BoundedMessageCache {
     fn new(max_count: NonZeroUsize, max_bytes: usize, max_age: Duration) -> Self {
         Self {
-            lru: LruCache::new(max_count),
+            // `sparse`: same cap and eviction as `new`, but the table grows with
+            // use instead of being preallocated for every topic (XX-312).
+            lru: LruCache::sparse(max_count),
             total_bytes: 0,
             max_count,
             max_bytes,
@@ -5339,8 +5343,10 @@ impl TopicState {
             eager_reply_claims: HashMap::new(),
             peer_scores: HashMap::new(),
             subscribers: Vec::new(),
-            replay_cache: LruCache::new(replay_cache_capacity()),
-            replay_dropped_ids: LruCache::new(replay_cache_capacity()),
+            // `sparse`: preallocating these two costs about 557 KB for every
+            // topic, however few messages it carries (XX-312).
+            replay_cache: LruCache::sparse(replay_cache_capacity()),
+            replay_dropped_ids: LruCache::sparse(replay_cache_capacity()),
             replay_ttl: Duration::from_secs(REPLAY_CACHE_TTL_SECS),
             last_activity: Instant::now(),
             peer_cooling: HashMap::new(),

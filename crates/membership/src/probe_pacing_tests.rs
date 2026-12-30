@@ -9,6 +9,7 @@
 use super::*;
 use bytes::Bytes;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const LOCAL: PeerId = PeerId::new([0; 32]);
 /// The peer whose direct path fails.
@@ -17,9 +18,21 @@ const TARGET: PeerId = PeerId::new([1; 32]);
 const HELPER: PeerId = PeerId::new([2; 32]);
 const STEP_MS: u64 = 100;
 
-#[derive(Default)]
 struct RecordingTransport {
+    local: PeerId,
     sent: RwLock<Vec<(PeerId, MembershipProtocolMessage)>>,
+    /// Generation of the connection to `TARGET`; 0 if the transport cannot tell.
+    generation: AtomicU64,
+}
+
+impl RecordingTransport {
+    fn new(local: PeerId) -> Arc<Self> {
+        Arc::new(Self {
+            local,
+            sent: RwLock::default(),
+            generation: AtomicU64::new(0),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -49,8 +62,44 @@ impl GossipTransport for RecordingTransport {
     async fn receive_message(&self) -> Result<(PeerId, GossipStreamType, Bytes)> {
         Err(anyhow!("no receive queue"))
     }
+    fn authenticated_session(&self, peer: PeerId) -> Option<AuthenticatedSession> {
+        let generation = self.generation.load(Ordering::Relaxed);
+        (peer == TARGET && generation != 0).then_some(AuthenticatedSession { peer, generation })
+    }
     fn local_peer_id(&self) -> PeerId {
-        LOCAL
+        self.local
+    }
+}
+
+fn detector(transport: &Arc<RecordingTransport>) -> SwimDetector<RecordingTransport> {
+    SwimDetector::new(
+        transport.local,
+        SWIM_PROBE_INTERVAL_SECS,
+        SWIM_SUSPECT_TIMEOUT_SECS,
+        SWIM_PROBE_FANOUT,
+        transport.clone(),
+    )
+}
+
+/// Move the std-clock timestamps of `swim` one step into the past.
+async fn backdate(swim: &SwimDetector<RecordingTransport>) {
+    let step = Duration::from_millis(STEP_MS);
+    for sent in swim.pending_probes.write().await.values_mut() {
+        *sent = sent.checked_sub(step).unwrap();
+    }
+    for requested in swim.pending_indirect_probes.write().await.values_mut() {
+        *requested = requested.checked_sub(step).unwrap();
+    }
+    for entry in swim.states.write().await.values_mut() {
+        entry.last_update = entry.last_update.checked_sub(step).unwrap();
+    }
+}
+
+/// Advance the Tokio clock one step and run the timers that expire.
+async fn advance() {
+    time::advance(Duration::from_millis(STEP_MS)).await;
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
     }
 }
 
@@ -61,6 +110,10 @@ struct Net {
     now_ms: u64,
     direct_path_up: bool,
     target_up: bool,
+    /// Whether the helper answers a `PingReq` for a live target.
+    helper_answers: bool,
+    /// Requesters that got an `AckResponse` from this node.
+    ack_responses: Vec<PeerId>,
     /// Virtual times of the pings to the target, and of the requests for it.
     pings: Vec<u64>,
     ping_reqs: Vec<u64>,
@@ -70,14 +123,8 @@ struct Net {
 
 impl Net {
     async fn new(peers: &[PeerId]) -> Self {
-        let transport = Arc::new(RecordingTransport::default());
-        let swim = SwimDetector::new(
-            LOCAL,
-            SWIM_PROBE_INTERVAL_SECS,
-            SWIM_SUSPECT_TIMEOUT_SECS,
-            SWIM_PROBE_FANOUT,
-            transport.clone(),
-        );
+        let transport = RecordingTransport::new(LOCAL);
+        let swim = detector(&transport);
         for peer in peers {
             swim.mark_alive(*peer).await;
         }
@@ -89,6 +136,8 @@ impl Net {
             now_ms: 0,
             direct_path_up: true,
             target_up: true,
+            helper_answers: true,
+            ack_responses: Vec::new(),
             pings: Vec::new(),
             ping_reqs: Vec::new(),
             not_alive: Vec::new(),
@@ -96,17 +145,8 @@ impl Net {
     }
 
     async fn step(&mut self) {
-        let step = Duration::from_millis(STEP_MS);
-        for sent in self.swim.pending_probes.write().await.values_mut() {
-            *sent = sent.checked_sub(step).unwrap();
-        }
-        for entry in self.swim.states.write().await.values_mut() {
-            entry.last_update = entry.last_update.checked_sub(step).unwrap();
-        }
-        time::advance(step).await;
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+        backdate(&self.swim).await;
+        advance().await;
         self.now_ms += STEP_MS;
 
         let sent = std::mem::take(&mut *self.transport.sent.write().await);
@@ -125,9 +165,12 @@ impl Net {
                     if target == TARGET =>
                 {
                     self.ping_reqs.push(self.now_ms);
-                    if self.target_up {
+                    if self.target_up && self.helper_answers {
                         self.swim.handle_ack_response(TARGET).await.unwrap();
                     }
+                }
+                MembershipProtocolMessage::Swim(SwimMessage::AckResponse { .. }) => {
+                    self.ack_responses.push(peer);
                 }
                 _ => {}
             }
@@ -307,4 +350,211 @@ async fn ping_requests_respect_the_quiet_period() {
         // The node's own probes are skipped while a requested ping is in flight.
         assert_eq!(net.pings.len() - own, expected);
     }
+}
+
+/// Requests that arrive within the 500 ms of an unanswered ping share it, also
+/// if the ping was itself sent for a request. Its ack answers all of them.
+#[tokio::test(start_paused = true)]
+async fn ping_requests_share_the_ping_in_flight() {
+    let requesters: Vec<PeerId> = (10..14).map(|id| PeerId::new([id; 32])).collect();
+    // With the node's own probe at 1 s in flight, and with no ping before.
+    for start_ms in [1_000, 200] {
+        for answered in [false, true] {
+            let mut net = Net::new(&[TARGET, HELPER]).await;
+            net.direct_path_up = false;
+            net.run_until(start_ms).await;
+            let mut sent_at = Vec::new();
+            for requester in &requesters {
+                net.swim.handle_ping_req(*requester, TARGET).await.unwrap();
+                let before = net.pings.len();
+                net.step().await;
+                sent_at.push(net.pings.len() - before);
+            }
+            println!("start {start_ms} ms: pings {:?}", net.pings);
+            assert_eq!(net.pings.len(), 1, "{sent_at:?}");
+
+            if answered {
+                net.swim.handle_ack(TARGET).await.unwrap();
+                net.step().await;
+                net.ack_responses.sort_by_key(|peer| *peer.as_bytes());
+                assert_eq!(net.ack_responses, requesters);
+            } else {
+                // One retry, then the full quiet period.
+                net.run_until(start_ms + 600).await;
+                for _ in 0..70 {
+                    net.swim.handle_ping_req(HELPER, TARGET).await.unwrap();
+                    net.step().await;
+                }
+                assert_eq!(net.pings.len(), 2, "{:?}", net.pings);
+                assert!(net.ack_responses.is_empty());
+            }
+        }
+    }
+}
+
+/// If no helper answers and the peer's own pings keep it alive, each quiet
+/// period has one direct recheck, and loss detection still has time to run.
+#[tokio::test(start_paused = true)]
+async fn rechecks_do_not_keep_a_dead_path_busy() {
+    let mut net = Net::new(&[TARGET, HELPER]).await;
+    net.direct_path_up = false;
+    net.helper_answers = false;
+    while net.now_ms < 60_000 {
+        if net.now_ms % 1_000 == 900 {
+            net.swim.handle_ping(TARGET).await.unwrap();
+        }
+        net.step().await;
+    }
+    let failover = [300, 500, 1024].map(|pto| (pto, failover_after(&net.pings, pto, 60_000)));
+    println!("direct pings in 60 s: {:?}", net.pings);
+    println!("modelled failover ms: {failover:?}");
+    assert!(net.pings.len() <= 8, "{:?}", net.pings);
+    for (pto, after) in failover {
+        assert!(
+            after.is_some_and(|ms| ms < 12_000),
+            "base PTO {pto} ms: failover after {after:?}"
+        );
+    }
+}
+
+/// A connection that is replaced while an indirect probe is pending starts with
+/// the first quiet period, not with the backoff of the old connection.
+#[tokio::test(start_paused = true)]
+async fn recheck_on_a_new_connection_starts_a_new_backoff() {
+    let mut net = Net::new(&[TARGET, HELPER]).await;
+    net.direct_path_up = false;
+    net.helper_answers = false;
+    net.transport.generation.store(1, Ordering::Relaxed);
+    while net.now_ms < 8_000 {
+        if net.now_ms == 2_200 {
+            net.transport.generation.store(2, Ordering::Relaxed);
+        }
+        if net.now_ms % 1_000 == 900 {
+            net.swim.handle_ping(TARGET).await.unwrap();
+        }
+        net.step().await;
+    }
+    assert_eq!(net.pings, [1_000, 2_500, 7_000]);
+}
+
+/// Two real detectors that both lose the target at 0.9 s. The target returns at
+/// 3 s, announces itself with one ping to each, and then only answers pings.
+struct Restart {
+    /// Virtual ms after the return during which a node did not see it alive.
+    not_alive_ms: [u64; 2],
+    seen_dead: bool,
+    /// Pings that both nodes sent to the target during the outage.
+    pings_while_down: usize,
+}
+
+async fn restart_target(new_generation: u64) -> Restart {
+    const RETURN_MS: u64 = 3_000;
+    let nodes = [LOCAL, HELPER].map(|id| {
+        let transport = RecordingTransport::new(id);
+        transport
+            .generation
+            .store(new_generation.min(1), Ordering::Relaxed);
+        let swim = detector(&transport);
+        (transport, swim)
+    });
+    for (transport, swim) in &nodes {
+        for peer in [LOCAL, HELPER, TARGET] {
+            if peer != transport.local {
+                swim.mark_alive(peer).await;
+            }
+        }
+    }
+    tokio::task::yield_now().await;
+
+    let mut result = Restart {
+        not_alive_ms: [0; 2],
+        seen_dead: false,
+        pings_while_down: 0,
+    };
+    let mut now_ms = 0;
+    while now_ms < 30_000 {
+        for (_, swim) in &nodes {
+            backdate(swim).await;
+        }
+        advance().await;
+        now_ms += STEP_MS;
+        if now_ms == RETURN_MS {
+            for (transport, swim) in &nodes {
+                transport
+                    .generation
+                    .store(new_generation, Ordering::Relaxed);
+                swim.handle_ping(TARGET).await.unwrap();
+            }
+        }
+        // Deliver messages, and the answers to them, until none is left.
+        loop {
+            let mut delivered = false;
+            for (index, (transport, swim)) in nodes.iter().enumerate() {
+                let peer_swim = &nodes[1 - index].1;
+                let sent = std::mem::take(&mut *transport.sent.write().await);
+                for (to, message) in sent {
+                    delivered = true;
+                    let MembershipProtocolMessage::Swim(message) = message else {
+                        continue;
+                    };
+                    if to == TARGET {
+                        if matches!(message, SwimMessage::Ping) {
+                            if now_ms >= RETURN_MS {
+                                swim.handle_ack(TARGET).await.unwrap();
+                            } else {
+                                result.pings_while_down += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    match message {
+                        SwimMessage::Ping => peer_swim.handle_ping(transport.local).await,
+                        SwimMessage::Ack => peer_swim.handle_ack(transport.local).await,
+                        SwimMessage::PingReq { target, requester } => {
+                            peer_swim.handle_ping_req(requester, target).await
+                        }
+                        SwimMessage::AckResponse { target, .. } => {
+                            peer_swim.handle_ack_response(target).await
+                        }
+                    }
+                    .unwrap();
+                }
+            }
+            if !delivered {
+                break;
+            }
+        }
+        if now_ms >= RETURN_MS {
+            for (index, (_, swim)) in nodes.iter().enumerate() {
+                let state = swim.get_state(&TARGET).await;
+                if state != Some(PeerState::Alive) {
+                    result.not_alive_ms[index] += STEP_MS;
+                }
+                result.seen_dead |= state == Some(PeerState::Dead);
+            }
+        }
+    }
+    println!(
+        "new generation {new_generation}: not alive after return {:?} ms, dead {}, {} pings while down",
+        result.not_alive_ms, result.seen_dead, result.pings_while_down
+    );
+    result
+}
+
+/// The unanswered pings of the old connection do not pace the new one.
+#[tokio::test(start_paused = true)]
+async fn restarted_peer_on_a_new_connection_stays_alive() {
+    let result = restart_target(2).await;
+    assert!(result.pings_while_down >= 2);
+    assert_eq!(result.not_alive_ms, [0, 0]);
+}
+
+/// If the transport cannot report the new connection and no late ack arrives,
+/// the recheck ends the false suspicion instead of the quiet period.
+#[tokio::test(start_paused = true)]
+async fn recheck_recovers_a_returned_peer_without_a_late_ack() {
+    let result = restart_target(0).await;
+    assert!(result.pings_while_down >= 2);
+    assert!(!result.seen_dead);
+    assert!(result.not_alive_ms.iter().all(|ms| *ms <= STEP_MS));
 }

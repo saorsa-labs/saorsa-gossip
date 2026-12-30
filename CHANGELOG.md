@@ -15,6 +15,10 @@ Not for release until a testnet run shows mixed versions (0.7.10 and this build)
 - New public API: `InnerSignatureValidator`, `InnerVerdict`, `PlumtreePubSub::{register_inner_signature_validator, unregister_inner_signature_validator, set_single_signature_enabled, set_single_signature_egress_killed, single_signature_stats}`, and `SingleSigStatsSnapshot`. `set_single_signature_enabled` must be called before connecting. The egress kill switch stops SGSS emission immediately while still accepting inbound SGSS.
 - `peek_message_kind` and `inspect_message_header` recognise SGSS frames.
 
+### Fixed
+
+- **Per-topic memory** (XX-312): none of the eight per-topic LRU tables preallocates its full capacity any more. A one-message topic now holds about 3 KB of heap instead of about 630 KB, or about 5 KB instead of about 2 MB once it has used every table. Caps and eviction are unchanged. Raises the `lru` floor to 0.18.3, the first version with `LruCache::sparse`.
+
 ## [0.7.10] - 2026-12-04
 
 ### Changed

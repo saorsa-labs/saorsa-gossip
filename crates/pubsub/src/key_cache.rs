@@ -43,6 +43,21 @@ const PENDING_TTL: Duration = Duration::from_secs(5);
 /// while still bounding control traffic against DoS.
 const CONTROL_BURST: f64 = 8.0;
 const CONTROL_REFILL_PER_SEC: f64 = 4.0;
+/// Bounded retry budget for `Control::Hello` and `Control::Capabilities`
+/// handshakes on a session generation when an initial control frame or its
+/// confirmation echo is dropped in flight (e.g. connect/generation race or
+/// UDP loss). Backoff doubles per attempt (1 s, 2 s, 4 s, 8 s) and stops
+/// cleanly so genuine pre-SG76 or legacy `<= 0.5.97` peers are never spammed.
+/// Such a peer sees at most this many extra `Hello`s per generation, and never
+/// a second `Capabilities` probe: until a peer has proved it speaks
+/// `Capabilities`, only `Hello` (which every SG76 peer understands and treats
+/// as idempotent) is retried.
+const MAX_HANDSHAKE_RETRIES: u8 = 4;
+const HANDSHAKE_RETRY_BASE: Duration = Duration::from_secs(1);
+
+fn handshake_retry_delay(retries: u8) -> Duration {
+    HANDSHAKE_RETRY_BASE.saturating_mul(1u32 << retries.min(MAX_HANDSHAKE_RETRIES))
+}
 
 /// Wave 2 (#137): wire `PRUNE` & `GRAFT` + 80 ms / 40 ms GRAFT timers.
 pub(crate) const CAP_WIRE_PRUNE_GRAFT: u64 = 1 << 0;
@@ -502,13 +517,25 @@ struct SessionState {
     hello_sent: bool,
     hello_pending: bool,
     hello_received: bool,
+    /// An actual `Hello` frame arrived (`hello_received` can also be implied
+    /// by `Capabilities`).
+    hello_frame_received: bool,
+    hello_last_sent_at: Option<Instant>,
+    hello_retries: u8,
     caps_sent: bool,
     caps_pending: bool,
     caps_received: bool,
     caps_ack_queued: bool,
     caps_ack_sent: bool,
     caps_ack_pending: bool,
+    caps_last_sent_at: Option<Instant>,
+    caps_retries: u8,
+    caps_reack_count: u8,
     peer_acked_our_caps: bool,
+    /// A confirmed peer sent another `Hello`, so it has probably lost its
+    /// session state and may have rejected our unsigned adverts. Replay them
+    /// once it confirms again.
+    replay_adverts: bool,
     peer_caps: u64,
     queued_acks: HashSet<PeerId>,
     queued_requests: HashSet<PeerId>,
@@ -524,13 +551,20 @@ impl SessionState {
             hello_sent: false,
             hello_pending: false,
             hello_received: false,
+            hello_frame_received: false,
+            hello_last_sent_at: None,
+            hello_retries: 0,
             caps_sent: false,
             caps_pending: false,
             caps_received: false,
             caps_ack_queued: false,
             caps_ack_sent: false,
             caps_ack_pending: false,
+            caps_last_sent_at: None,
+            caps_retries: 0,
+            caps_reack_count: 0,
             peer_acked_our_caps: false,
+            replay_adverts: false,
             peer_caps: 0,
             queued_acks: HashSet::new(),
             queued_requests: HashSet::new(),
@@ -554,6 +588,24 @@ impl SessionState {
         self.tokens -= 1.0;
         true
     }
+
+    /// The peer confirmed Wave 2 on this session, then lost its state. Until
+    /// it confirms again it cannot accept Wave 2 frames.
+    fn peer_resyncing(&self) -> bool {
+        self.replay_adverts && !self.peer_acked_our_caps
+    }
+
+    /// Queue one more confirmation echo, within the retry budget.
+    fn queue_caps_reack(&mut self) {
+        if !self.caps_ack_queued
+            && !self.caps_ack_pending
+            && self.caps_reack_count < MAX_HANDSHAKE_RETRIES
+        {
+            self.caps_ack_queued = true;
+            self.caps_reack_count = self.caps_reack_count.saturating_add(1);
+        }
+    }
+
     fn is_wave2_confirmed(&self, local_caps: u64) -> bool {
         local_caps != 0
             && self.hello_sent
@@ -611,16 +663,18 @@ impl KeyCache {
         self.stats.clone()
     }
 
-    pub(crate) fn observe_session(&mut self, session: AuthenticatedSession, now: Instant) {
+    pub(crate) fn observe_session(&mut self, session: AuthenticatedSession, now: Instant) -> bool {
         match self.sessions.get(&session.peer) {
-            Some(s) if s.generation == session.generation => return,
+            Some(s) if s.generation == session.generation => return false,
             Some(_) => self.clear_peer(session.peer),
             None => {}
         }
         if self.sessions.len() < MAX_SESSIONS {
             self.sessions
                 .insert(session.peer, SessionState::new(session.generation, now));
+            return true;
         }
+        false
     }
 
     fn sync_confirmed_wave2_sessions(&self) {
@@ -662,6 +716,13 @@ impl KeyCache {
         for key in ack_keys {
             self.acknowledged.pop(&key);
         }
+        self.forget_announced_inbound(peer);
+        self.sync_confirmed_wave2_sessions();
+    }
+
+    /// Forget which keys we have acknowledged to `peer`, so that its next
+    /// full-key frame is acknowledged again.
+    fn forget_announced_inbound(&mut self, peer: PeerId) {
         let inbound_keys: Vec<_> = self
             .announced_inbound
             .iter()
@@ -670,7 +731,6 @@ impl KeyCache {
         for key in inbound_keys {
             self.announced_inbound.pop(&key);
         }
-        self.sync_confirmed_wave2_sessions();
     }
 
     pub(crate) fn forget_stale(&mut self, session: AuthenticatedSession) {
@@ -712,6 +772,11 @@ impl KeyCache {
     /// `Capabilities` on this exact session generation (the remote peer has
     /// advertised `cap` AND explicitly echoed our exact `local_caps` back in
     /// `acked_peer_flags`). Use this for ALL outbound Wave 2 egress decisions.
+    ///
+    /// While a peer that lost its state is resyncing, only
+    /// `CAP_CONTENT_BOUND_MSG_ID` stays available: signed IHAVEs may still
+    /// name v3 ids, but nothing goes out in a form the peer would reject for
+    /// lack of a confirmed session.
     pub(crate) fn supports_cap(&self, session: AuthenticatedSession, cap: u64) -> bool {
         cap != 0
             && self.sessions.get(&session.peer).is_some_and(|state| {
@@ -719,7 +784,8 @@ impl KeyCache {
                     && state.hello_sent
                     && state.hello_received
                     && state.caps_received
-                    && state.peer_acked_our_caps
+                    && (state.peer_acked_our_caps
+                        || (state.peer_resyncing() && cap == CAP_CONTENT_BOUND_MSG_ID))
                     && (self.local_caps & state.peer_caps & cap) == cap
             })
     }
@@ -753,12 +819,16 @@ impl KeyCache {
     /// is idempotent, whereas a differing bitmask or mismatched echo on the
     /// same generation is rejected as malformed to eliminate mid-session
     /// protocol oscillation.
+    ///
+    /// Returns `true` when the peer has confirmed again after losing its
+    /// session state, so adverts it may have rejected should be replayed.
     pub(crate) fn received_capabilities(
         &mut self,
         session: AuthenticatedSession,
         flags: u64,
         acked_peer_flags: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut replay_adverts = false;
         if let Some(state) = self.sessions.get_mut(&session.peer) {
             if state.generation == session.generation {
                 if state.caps_received {
@@ -775,21 +845,61 @@ impl KeyCache {
                         acked == self.local_caps,
                         "mismatched Wave 2 capability confirmation on same session"
                     );
+                    if !state.peer_acked_our_caps {
+                        // Each confirmed episode earns a fresh retry budget,
+                        // so repeated state loss stays recoverable.
+                        state.caps_retries = 0;
+                        state.caps_reack_count = 0;
+                    }
                     state.peer_acked_our_caps = true;
+                    replay_adverts = std::mem::take(&mut state.replay_adverts);
                 }
-                if self.local_caps != 0 && !state.caps_ack_sent {
-                    state.caps_ack_queued = true;
+                // A verified, adjacent-peer-signed `Control::Capabilities` is
+                // only emitted by peers that support `Hello { key_ref_version: 1 }`.
+                // Recording `hello_received` here avoids a permanent deadlock
+                // when the peer's `Hello` on an independent QUIC uni stream was
+                // dropped or reordered behind `Capabilities`.
+                state.hello_received = true;
+                if self.local_caps != 0 {
+                    if !state.caps_ack_sent {
+                        state.caps_ack_queued = true;
+                    } else if acked_peer_flags.is_none() {
+                        // Peer resent an unacknowledged Capabilities frame,
+                        // indicating our earlier confirmation echo was lost.
+                        state.queue_caps_reack();
+                    }
                 }
             }
         }
         self.sync_confirmed_wave2_sessions();
-        Ok(())
+        Ok(replay_adverts)
     }
 
     pub(crate) fn received_hello(&mut self, session: AuthenticatedSession) {
         if let Some(state) = self.sessions.get_mut(&session.peer) {
             if state.generation == session.generation {
+                // A Hello alone is not evidence that the peer speaks
+                // Capabilities, so it must not trigger a second probe.
                 state.hello_received = true;
+                let repeated = std::mem::replace(&mut state.hello_frame_received, true);
+                // This peer has already sent Capabilities, so it is not a
+                // legacy or Wave 2-disabled peer. A Hello after our
+                // confirmation echo means it may have lost its session state,
+                // which only another echo can rebuild.
+                if self.local_caps != 0 && state.caps_received && state.caps_ack_sent {
+                    if state.peer_acked_our_caps {
+                        state.replay_adverts = true;
+                        // A first Hello may just be reordered behind
+                        // Capabilities, so it only earns an echo. If a retried
+                        // Hello arrives this late instead, our Capabilities
+                        // retries restore the session.
+                        if repeated {
+                            state.peer_acked_our_caps = false;
+                        }
+                    }
+                    state.queue_caps_reack();
+                    self.forget_announced_inbound(session.peer);
+                }
             }
         }
         self.sync_confirmed_wave2_sessions();
@@ -1070,9 +1180,23 @@ impl KeyCache {
                 return None;
             }
             state.hello_pending = true;
+            state.hello_last_sent_at = Some(now);
             return Some(Control::Hello { key_ref_version: 1 });
         }
         if !state.hello_received {
+            if !state.hello_pending
+                && state.hello_retries < MAX_HANDSHAKE_RETRIES
+                && state.hello_last_sent_at.is_some_and(|last| {
+                    now.saturating_duration_since(last)
+                        >= handshake_retry_delay(state.hello_retries)
+                })
+                && state.consume_token(now)
+            {
+                state.hello_pending = true;
+                state.hello_retries = state.hello_retries.saturating_add(1);
+                state.hello_last_sent_at = Some(now);
+                return Some(Control::Hello { key_ref_version: 1 });
+            }
             return None;
         }
         if !state.queued_requests.is_empty() {
@@ -1105,15 +1229,12 @@ impl KeyCache {
             let key_ids = take_ids(&mut state.queued_acks);
             return Some(Control::Ack { key_ids });
         }
-        if self.local_caps != 0
-            && state.caps_ack_queued
-            && !state.caps_ack_sent
-            && !state.caps_ack_pending
-        {
+        if self.local_caps != 0 && state.caps_ack_queued && !state.caps_ack_pending {
             if !state.consume_token(now) {
                 return None;
             }
             state.caps_ack_pending = true;
+            state.caps_last_sent_at = Some(now);
             return Some(Control::Capabilities {
                 flags: self.local_caps,
                 acked_peer_flags: Some(state.peer_caps),
@@ -1124,9 +1245,59 @@ impl KeyCache {
                 return None;
             }
             state.caps_pending = true;
+            state.caps_last_sent_at = Some(now);
             return Some(Control::Capabilities {
                 flags: self.local_caps,
                 acked_peer_flags: None,
+            });
+        }
+        if self.local_caps != 0
+            && state.caps_sent
+            && !state.peer_acked_our_caps
+            && !state.hello_pending
+            && !state.caps_pending
+            && !state.caps_ack_pending
+        {
+            // Until the peer has sent Capabilities it may be a genuine legacy
+            // peer, which must see at most one Capabilities probe per session.
+            // Retry Hello instead: that unblocks a peer which lost our first
+            // Hello. If both sides' Capabilities were lost, the session stays
+            // on signed v3 frames until its next generation.
+            let probe_hello = !state.caps_received;
+            let retries = if probe_hello {
+                state.hello_retries
+            } else {
+                state.caps_retries
+            };
+            let last_sent = state.hello_last_sent_at.max(state.caps_last_sent_at);
+            let due = retries < MAX_HANDSHAKE_RETRIES
+                && last_sent.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= handshake_retry_delay(retries)
+                });
+            if !due || !state.consume_token(now) {
+                return None;
+            }
+            if probe_hello {
+                state.hello_pending = true;
+                state.hello_retries = state.hello_retries.saturating_add(1);
+                state.hello_last_sent_at = Some(now);
+                return Some(Control::Hello { key_ref_version: 1 });
+            }
+            state.caps_retries = state.caps_retries.saturating_add(1);
+            state.caps_last_sent_at = Some(now);
+            // The first retry repeats our confirmation echo, which heals a
+            // lost echo even against an unmodified peer. Later retries send
+            // `acked_peer_flags: None`, which asks a retry-aware peer to
+            // repeat its own echo.
+            let acked_peer_flags = (state.caps_retries == 1).then_some(state.peer_caps);
+            if acked_peer_flags.is_some() {
+                state.caps_ack_pending = true;
+            } else {
+                state.caps_pending = true;
+            }
+            return Some(Control::Capabilities {
+                flags: self.local_caps,
+                acked_peer_flags,
             });
         }
         None

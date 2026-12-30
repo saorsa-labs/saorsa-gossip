@@ -6,7 +6,9 @@
 //! - **HyParView** for partial views (active + passive) with periodic shuffle
 //! - **SWIM failure detection** with configurable K-random-peer probing (default K=3),
 //!   direct probes (`Ping`/`Ack`), indirect probes (`PingReq`/`AckResponse`),
-//!   and Alive -> Suspect -> Dead state transitions
+//!   and Alive -> Suspect -> Dead state transitions. A peer that leaves direct
+//!   probes unanswered gets them at a backed-off rate, and indirect probes in
+//!   between
 //! - Unified `MembershipProtocolMessage` envelope for routing HyParView and SWIM messages
 
 use anyhow::{anyhow, Result};
@@ -41,6 +43,18 @@ pub const SWIM_PROBE_FANOUT: usize = 3;
 pub const SWIM_INDIRECT_PROBE_FANOUT: usize = 3;
 /// Timeout in milliseconds before marking probe as failed (per SPEC.md)
 pub const SWIM_ACK_TIMEOUT_MS: u64 = 500;
+
+/// Quiet period after the first unanswered direct probe; it doubles with each
+/// further one, up to [`DIRECT_PROBE_MAX_QUIET`].
+///
+/// Every ack-eliciting packet restarts the QUIC loss-detection timer, so a
+/// ping each second on a dead path can postpone the PTOs that trigger relay
+/// failover for ever (ant-quic#436). Failover needs three PTOs, that is 7x the
+/// base PTO without a send: 4 s covers a base PTO of 570 ms, and 8 s covers the
+/// 1024 ms of a path that has no RTT sample yet.
+const DIRECT_PROBE_BASE_QUIET: Duration = Duration::from_secs(4);
+/// Upper bound of the quiet period between direct probes.
+const DIRECT_PROBE_MAX_QUIET: Duration = Duration::from_secs(16);
 
 /// SWIM protocol messages
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -401,6 +415,99 @@ pub enum PeerState {
 struct SwimPeerEntry {
     state: PeerState,
     last_update: Instant,
+    /// Direct probes tried since the peer's last direct `Ack`, including failed
+    /// sends. Kept across state changes: an indirect ack shows that the peer is
+    /// alive, not that the direct path works.
+    unanswered: Option<UnansweredProbes>,
+}
+
+impl SwimPeerEntry {
+    /// Set the state of `peer`, keeping its direct-probe record. Returns the
+    /// previous state.
+    fn set_state(
+        states: &mut HashMap<PeerId, SwimPeerEntry>,
+        peer: PeerId,
+        state: PeerState,
+    ) -> Option<PeerState> {
+        let unanswered = states.get(&peer).and_then(|entry| entry.unanswered);
+        let entry = SwimPeerEntry {
+            state,
+            last_update: Instant::now(),
+            unanswered,
+        };
+        states.insert(peer, entry).map(|previous| previous.state)
+    }
+
+    fn record_direct_probe(&mut self, now: time::Instant) {
+        let count = self.unanswered.map_or(0, |probes| probes.count);
+        self.unanswered = Some(UnansweredProbes {
+            count: count.saturating_add(1),
+            last_sent: now,
+        });
+    }
+
+    /// Choose the route of this node's periodic probe, and record the probe if
+    /// it goes on the direct path.
+    fn route_probe(&mut self, now: time::Instant) -> ProbeRoute {
+        match self.unanswered {
+            Some(probes) if probes.in_flight(now) => return ProbeRoute::InFlight,
+            Some(probes) if probes.is_quiet(now) => return ProbeRoute::Indirect,
+            _ => {}
+        }
+        self.record_direct_probe(now);
+        ProbeRoute::Direct
+    }
+
+    /// Whether to ping this peer for another node's `PingReq`; records the ping.
+    ///
+    /// One unanswered probe does not refuse the request: this ping is then the
+    /// only direct retry, and its ack can clear a false suspicion on both nodes.
+    fn allow_requested_ping(&mut self, now: time::Instant) -> bool {
+        match self.unanswered {
+            Some(probes) if probes.in_flight(now) => return true,
+            Some(probes) if probes.count > 1 && probes.is_quiet(now) => return false,
+            _ => {}
+        }
+        self.record_direct_probe(now);
+        true
+    }
+}
+
+/// Direct probes that a peer has not answered.
+#[derive(Clone, Copy, Debug)]
+struct UnansweredProbes {
+    count: u32,
+    /// On the Tokio clock, like the probe interval that it is compared with.
+    last_sent: time::Instant,
+}
+
+impl UnansweredProbes {
+    /// The first probe can still be answered in time. After an unanswered one,
+    /// the path counts as failing even while a retry is on its way.
+    fn in_flight(&self, now: time::Instant) -> bool {
+        self.count == 1
+            && now.duration_since(self.last_sent) < Duration::from_millis(SWIM_ACK_TIMEOUT_MS)
+    }
+
+    /// The direct path must stay quiet, so that loss detection can run.
+    fn is_quiet(&self, now: time::Instant) -> bool {
+        let factor = 2u32.saturating_pow(self.count.saturating_sub(1));
+        let quiet = DIRECT_PROBE_BASE_QUIET
+            .saturating_mul(factor)
+            .min(DIRECT_PROBE_MAX_QUIET);
+        now.duration_since(self.last_sent) < quiet
+    }
+}
+
+/// How a periodic probe reaches its peer.
+#[derive(Clone, Copy, Debug)]
+enum ProbeRoute {
+    /// Ping the peer.
+    Direct,
+    /// Ask other peers to ping it; its direct path is in a quiet period.
+    Indirect,
+    /// Send nothing: the last ping can still be answered.
+    InFlight,
 }
 
 /// SWIM failure detector
@@ -491,14 +598,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
         peer: PeerId,
         events: &tokio::sync::broadcast::Sender<MembershipEvent>,
     ) {
-        let previous = states.insert(
-            peer,
-            SwimPeerEntry {
-                state: PeerState::Alive,
-                last_update: Instant::now(),
-            },
-        );
-        let prev_state = previous.map(|entry| entry.state);
+        let prev_state = SwimPeerEntry::set_state(states, peer, PeerState::Alive);
         if prev_state != Some(PeerState::Alive) {
             let _ = events.send(MembershipEvent::SwimStateChanged {
                 peer,
@@ -529,14 +629,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
     /// Mark a peer as dead
     pub async fn mark_dead(&self, peer: PeerId) {
         let mut states = self.states.write().await;
-        let previous = states.insert(
-            peer,
-            SwimPeerEntry {
-                state: PeerState::Dead,
-                last_update: Instant::now(),
-            },
-        );
-        let prev_state = previous.map(|entry| entry.state);
+        let prev_state = SwimPeerEntry::set_state(&mut states, peer, PeerState::Dead);
         if prev_state != Some(PeerState::Dead) {
             let _ = self.events.send(MembershipEvent::SwimStateChanged {
                 peer,
@@ -635,14 +728,22 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
 
     /// Handle incoming Ack message
     ///
-    /// Marks the sender as alive and clears any pending probe for this peer.
+    /// Marks the sender as alive, clears any pending probe for this peer, and
+    /// restores direct probes at the normal rate.
     pub async fn handle_ack(&self, sender: PeerId) -> Result<()> {
         // Clear the pending probe first, then mark the sender alive (it
         // responded to our ping). The probe-timeout task re-checks the probe
         // while it holds the state lock, so this ACK is either seen by that
         // re-check or marks the sender alive after the timeout's write.
         let was_pending = self.clear_probe(&sender).await;
-        self.mark_alive(sender).await;
+        {
+            let mut states = self.states.write().await;
+            Self::set_alive(&mut states, sender, &self.events);
+            // Only a direct ack shows that the direct path works both ways.
+            if let Some(entry) = states.get_mut(&sender) {
+                entry.unanswered = None;
+            }
+        }
         let indirect_requesters = self.take_indirect_probe_requesters(sender).await;
 
         if was_pending {
@@ -675,52 +776,64 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
 
     /// Request indirect probes for a target peer from K random alive peers
     pub async fn request_indirect_probes(&self, target: PeerId) -> Result<()> {
-        let states = self.states.read().await;
+        let helpers = Self::pick_indirect_probers(&self.states, self.self_peer_id, target).await;
+        Self::send_ping_reqs(&self.transport, self.self_peer_id, target, helpers).await;
+        Ok(())
+    }
+
+    /// Select up to K random alive peers to probe `target` for this node.
+    async fn pick_indirect_probers(
+        states: &RwLock<HashMap<PeerId, SwimPeerEntry>>,
+        self_peer_id: PeerId,
+        target: PeerId,
+    ) -> Vec<PeerId> {
+        use rand::seq::SliceRandom;
+
         let alive_peers: Vec<PeerId> = states
+            .read()
+            .await
             .iter()
             .filter(|(peer, entry)| {
-                entry.state == PeerState::Alive && **peer != target && **peer != self.self_peer_id
+                entry.state == PeerState::Alive && **peer != target && **peer != self_peer_id
             })
             .map(|(peer, _)| *peer)
             .collect();
-        drop(states);
+        let mut rng = rand::rngs::StdRng::from_entropy();
+        alive_peers
+            .choose_multiple(&mut rng, SWIM_INDIRECT_PROBE_FANOUT)
+            .copied()
+            .collect()
+    }
 
-        if alive_peers.is_empty() {
+    /// Ask each of `helpers` to probe `target` (best effort).
+    async fn send_ping_reqs(
+        transport: &T,
+        self_peer_id: PeerId,
+        target: PeerId,
+        helpers: Vec<PeerId>,
+    ) {
+        if helpers.is_empty() {
             debug!(target = %target, "SWIM: No alive peers for indirect probes");
-            return Ok(());
+            return;
         }
-
-        // Select K random alive peers for indirect probing
-        let probe_count = SWIM_INDIRECT_PROBE_FANOUT.min(alive_peers.len());
-        let peers_to_ask: Vec<PeerId> = {
-            use rand::seq::SliceRandom;
-            let mut rng = rand::rngs::StdRng::from_entropy();
-            alive_peers
-                .choose_multiple(&mut rng, probe_count)
-                .copied()
-                .collect()
-        };
-
         debug!(
             target = %target,
-            indirect_probers = ?peers_to_ask,
+            indirect_probers = ?helpers,
             "SWIM: Requesting indirect probes"
         );
 
-        // Send PingReq to each selected peer
-        for peer in peers_to_ask {
+        for helper in helpers {
             let wrapped = MembershipProtocolMessage::Swim(SwimMessage::PingReq {
                 target,
-                requester: self.self_peer_id,
+                requester: self_peer_id,
             });
             match postcard::to_stdvec(&wrapped) {
                 Ok(bytes) => {
-                    if let Err(e) = self
-                        .transport
-                        .send_to_peer(peer, GossipStreamType::Membership, bytes.into())
+                    if let Err(e) = transport
+                        .send_to_peer(helper, GossipStreamType::Membership, bytes.into())
                         .await
                     {
-                        debug!(?e, peer_id = %peer, "SWIM: PingReq send failed");
+                        debug!(?e, peer_id = %helper, "SWIM: PingReq send failed");
                     }
                 }
                 Err(e) => {
@@ -728,17 +841,29 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
                 }
             }
         }
-
-        Ok(())
     }
 
     /// Handle incoming PingReq message - probe target on behalf of requester
+    ///
+    /// Sends nothing while this node's own direct path to the target is in a
+    /// quiet period: the ping would postpone that path's loss detection.
     pub async fn handle_ping_req(&self, requester: PeerId, target: PeerId) -> Result<()> {
         trace!(
             requester = %requester,
             target = %target,
             "SWIM: Received PingReq, probing target"
         );
+
+        let allowed = self
+            .states
+            .write()
+            .await
+            .get_mut(&target)
+            .is_none_or(|entry| entry.allow_requested_ping(time::Instant::now()));
+        if !allowed {
+            debug!(target = %target, "SWIM: Direct path is quiet, PingReq not served");
+            return Ok(());
+        }
 
         self.record_indirect_probe_request(requester, target).await;
 
@@ -883,57 +1008,8 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
                     }
 
                     // Request indirect probes
-                    let states_read = states.read().await;
-                    let alive_peers: Vec<PeerId> = states_read
-                        .iter()
-                        .filter(|(p, entry)| {
-                            entry.state == PeerState::Alive && **p != peer && **p != self_peer_id
-                        })
-                        .map(|(p, _)| *p)
-                        .collect();
-                    drop(states_read);
-
-                    if !alive_peers.is_empty() {
-                        use rand::seq::SliceRandom;
-                        let probe_count = SWIM_INDIRECT_PROBE_FANOUT.min(alive_peers.len());
-                        let peers_to_ask: Vec<PeerId> = {
-                            let mut rng = rand::rngs::StdRng::from_entropy();
-                            alive_peers
-                                .choose_multiple(&mut rng, probe_count)
-                                .copied()
-                                .collect()
-                        };
-
-                        debug!(
-                            target = %peer,
-                            indirect_probers = ?peers_to_ask,
-                            "SWIM: Requesting indirect probes after timeout"
-                        );
-
-                        for indirect_peer in peers_to_ask {
-                            let wrapped = MembershipProtocolMessage::Swim(SwimMessage::PingReq {
-                                target: peer,
-                                requester: self_peer_id,
-                            });
-                            match postcard::to_stdvec(&wrapped) {
-                                Ok(bytes) => {
-                                    if let Err(e) = transport
-                                        .send_to_peer(
-                                            indirect_peer,
-                                            GossipStreamType::Membership,
-                                            bytes.into(),
-                                        )
-                                        .await
-                                    {
-                                        debug!(?e, peer_id = %indirect_peer, "SWIM: PingReq send failed");
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!(?e, "SWIM: PingReq message serialization failed");
-                                }
-                            }
-                        }
-                    }
+                    let helpers = Self::pick_indirect_probers(&states, self_peer_id, peer).await;
+                    Self::send_ping_reqs(&transport, self_peer_id, peer, helpers).await;
                 }
             }
         });
@@ -945,6 +1021,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
         let pending_probes = self.pending_probes.clone();
         let probe_period = self.probe_period;
         let probe_fanout = self.probe_fanout;
+        let self_peer_id = self.self_peer_id;
         let transport = self.transport.clone();
 
         tokio::spawn(async move {
@@ -990,6 +1067,39 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
                 );
 
                 for peer in peers_to_probe {
+                    let route = states
+                        .write()
+                        .await
+                        .get_mut(&peer)
+                        .map_or(ProbeRoute::Direct, |entry| {
+                            entry.route_probe(time::Instant::now())
+                        });
+                    match route {
+                        ProbeRoute::Direct => {}
+                        ProbeRoute::InFlight => continue,
+                        ProbeRoute::Indirect => {
+                            let helpers =
+                                Self::pick_indirect_probers(&states, self_peer_id, peer).await;
+                            if !helpers.is_empty() {
+                                // This probe times out as a direct one does, so a
+                                // dead peer is found just as fast.
+                                pending_probes
+                                    .write()
+                                    .await
+                                    .entry(peer)
+                                    .or_insert_with(Instant::now);
+                                Self::send_ping_reqs(&transport, self_peer_id, peer, helpers).await;
+                                continue;
+                            }
+                            // Only a direct ping can test the peer. This does not
+                            // repeat on a dead path: with no helper to answer for
+                            // it, the peer stays suspect and gets no more probes.
+                            if let Some(entry) = states.write().await.get_mut(&peer) {
+                                entry.record_direct_probe(time::Instant::now());
+                            }
+                        }
+                    }
+
                     // Record probe for timeout tracking (don't overwrite existing pending probes)
                     {
                         let mut pending = pending_probes.write().await;
@@ -1048,13 +1158,7 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
 
                 // Mark timed-out suspects as dead
                 for peer in to_mark_dead {
-                    states_guard.insert(
-                        peer,
-                        SwimPeerEntry {
-                            state: PeerState::Dead,
-                            last_update: now,
-                        },
-                    );
+                    SwimPeerEntry::set_state(&mut states_guard, peer, PeerState::Dead);
                     let _ = events.send(MembershipEvent::SwimStateChanged {
                         peer,
                         previous: Some(PeerState::Suspect),
@@ -2498,6 +2602,9 @@ mod join_budget_tests;
 
 #[cfg(test)]
 mod connectivity_tests;
+
+#[cfg(test)]
+mod probe_pacing_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

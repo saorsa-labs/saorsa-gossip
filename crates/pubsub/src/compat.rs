@@ -1240,6 +1240,9 @@ impl<T: GossipTransport + 'static> GossipTransport for PolicyTransport<T> {
     async fn connected_peer_ids(&self) -> Vec<PeerId> {
         self.inner.connected_peer_ids().await
     }
+    fn peer_rtt(&self, peer: PeerId) -> Option<Duration> {
+        self.inner.peer_rtt(peer)
+    }
     fn local_peer_id(&self) -> PeerId {
         self.inner.local_peer_id()
     }

@@ -42,7 +42,8 @@ pub use single_sig::{InnerSignatureValidator, InnerVerdict, SingleSigStatsSnapsh
 
 use crate::compat::PolicyTransport;
 use crate::timing::{
-    AdaptiveCoolingConfig, PerPeerRttTracker, GRAFT_PRIMARY_DELAY_MAX, GRAFT_PRIMARY_DELAY_MIN,
+    AdaptiveCoolingConfig, PerPeerRttTracker, GRAFT_FALLBACK_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX,
+    GRAFT_PRIMARY_DELAY_MIN,
 };
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
@@ -156,7 +157,7 @@ const MAX_PENDING_IHAVE: usize = MAX_IHAVE_BATCH_SIZE;
 const IHAVE_FLUSH_INTERVAL_MS: u64 = 100;
 
 /// Wave 2 (#137): fast flush tick for Critical topics (`<= 25 ms` under A06)
-/// and iroh-gossip-style GRAFT timers (80 ms primary / 40 ms fallback).
+/// and RTT-aware GRAFT timers (`80 ms`–`1 s` primary / `120 ms`–`1 s` fallback).
 const WAVE2_FAST_TICK_MS: u64 = 20;
 
 /// Wave 2 (#137): cross-topic 1-hop control coalescing interval for
@@ -168,13 +169,8 @@ const WAVE2_NORMAL_COALESCE_INTERVAL: Duration = Duration::from_millis(300);
 /// mesh size grows.
 const WAVE2_D_LAZY_CAP: usize = 6;
 
-/// Wave 2 (#137): fallback GRAFT timer armed after primary GRAFT expires when
-/// additional IHAVE advertisers are queued. Sized above typical WAN RTT (120 ms)
-/// to avoid spurious multi-pull while keeping repair latency low.
-const GRAFT_FALLBACK_DELAY: Duration = Duration::from_millis(120);
-
 /// TTL for tracking recently sent per-message GRAFTs so late EAGER arrivals
-/// from non-grafted peers can be counted as premature grafts.
+/// from non-grafted peers can be counted internally as premature grafts.
 const RECENT_GRAFT_SENT_TTL: Duration = Duration::from_secs(15);
 
 /// Maximum fallback advertisers retained per pending GRAFT timer.
@@ -941,6 +937,12 @@ struct Wave2Stats {
     graft_timer_cancelled_by_eager: AtomicU64,
     graft_timer_primary_fired: AtomicU64,
     graft_timer_fallback_fired: AtomicU64,
+    /// Internal approximate premature-GRAFT counter (held out of serialized
+    /// `Wave2StatsSnapshot` until explicitly approved). Notes:
+    /// - Can slightly overcount if a genuine loss repair is followed within
+    ///   15 s by a duplicate EAGER from another peer.
+    /// - Can slightly undercount if EAGER arrives while the GRAFT send is
+    ///   still in flight before `record_graft_sent` runs on completion.
     eager_after_graft: AtomicU64,
     idontwant_sent: AtomicU64,
     idontwant_received: AtomicU64,
@@ -978,11 +980,8 @@ pub struct Wave2StatsSnapshot {
     pub graft_timer_cancelled_by_eager: u64,
     /// Primary GRAFT timers that expired and emitted `GRAFT`.
     pub graft_timer_primary_fired: u64,
-    /// Fallback 120 ms GRAFT timers that expired and emitted `GRAFT`.
+    /// Fallback RTT-aware GRAFT timers that expired and emitted `GRAFT`.
     pub graft_timer_fallback_fired: u64,
-    /// `EAGER` frames received from a non-grafted peer after a `GRAFT` was
-    /// already sent for the same message (premature GRAFT indicator).
-    pub eager_after_graft: u64,
     /// `IDONTWANT` ops emitted for `>= 1 KiB` messages.
     pub idontwant_sent: u64,
     /// `IDONTWANT` ops received from authenticated peers.
@@ -1030,7 +1029,6 @@ impl Wave2Stats {
                 .load(Ordering::Relaxed),
             graft_timer_primary_fired: self.graft_timer_primary_fired.load(Ordering::Relaxed),
             graft_timer_fallback_fired: self.graft_timer_fallback_fired.load(Ordering::Relaxed),
-            eager_after_graft: self.eager_after_graft.load(Ordering::Relaxed),
             idontwant_sent: self.idontwant_sent.load(Ordering::Relaxed),
             idontwant_received: self.idontwant_received.load(Ordering::Relaxed),
             idontwant_eager_suppressed: self.idontwant_eager_suppressed.load(Ordering::Relaxed),
@@ -2860,15 +2858,25 @@ async fn refresh_connected_peers_snapshot_once<T: GossipTransport + 'static>(
     snapshot: &Arc<StdRwLock<Option<HashSet<PeerId>>>>,
     transport: &Arc<T>,
     stage_stats: &Arc<PubSubStageStats>,
+    rtt_tracker: &Arc<PerPeerRttTracker>,
 ) {
     let connected: HashSet<PeerId> = transport.connected_peer_ids().await.into_iter().collect();
+    let now = Instant::now();
     if connected.is_empty() {
         store_connected_peers_snapshot(snapshot.as_ref(), None);
+        rtt_tracker.prune_expired_srtt_at(now);
         debug!("PubSub transport connectivity snapshot unavailable; failing open");
         return;
     }
 
     store_connected_peers_snapshot(snapshot.as_ref(), Some(connected.clone()));
+    rtt_tracker.retain_connected(&connected);
+    for &peer in &connected {
+        match transport.peer_rtt(peer) {
+            Some(srtt) => rtt_tracker.set_srtt_at(peer, srtt, now),
+            None => rtt_tracker.clear_srtt(&peer),
+        }
+    }
 
     let mut total_eager_pruned = 0usize;
     let mut total_lazy_pruned = 0usize;
@@ -4860,7 +4868,9 @@ struct PayloadReplayEntry {
 /// Armed with an RTT-aware primary delay (`clamp(1.5 * SRTT + flush, 80ms, 1s)`).
 /// If EAGER arrives first, the timer is cancelled with zero repair traffic. On
 /// expiry, we emit `GRAFT(topic, Some(msg_id))` to `current_peer`; if fallback
-/// advertisers are queued, the timer re-arms at `now + GRAFT_FALLBACK_DELAY`.
+/// advertisers are queued, the timer re-arms at `now + fallback_delay` where
+/// `fallback_delay = max(primary_delay(current_peer), 120ms)` so the fallback
+/// waits for a full primary RTT reply window.
 struct PendingGraftTimer {
     deadline: Instant,
     current_peer: PeerId,
@@ -5706,31 +5716,41 @@ impl TopicState {
         let Some(cache) = self.recent_graft_sent.as_mut() else {
             return false;
         };
-        let Some(entry) = cache.get_mut(msg_id) else {
-            return false;
+        let expired = {
+            let Some(entry) = cache.peek_mut(msg_id) else {
+                return false;
+            };
+            if now.saturating_duration_since(entry.sent_at) >= RECENT_GRAFT_SENT_TTL {
+                true
+            } else if entry.eager_counted || entry.grafted_peers.contains(&from) {
+                return false;
+            } else {
+                entry.eager_counted = true;
+                return true;
+            }
         };
-        if now.saturating_duration_since(entry.sent_at) >= RECENT_GRAFT_SENT_TTL {
+        if expired {
             cache.pop(msg_id);
-            return false;
         }
-        if entry.eager_counted || entry.grafted_peers.contains(&from) {
-            return false;
-        }
-        entry.eager_counted = true;
-        true
+        false
     }
 
     /// Drain up to `max_take` pending GRAFT timers whose deadline has arrived (`<= now`).
     /// Returns `(peer, msg_id, is_fallback, has_more_fallbacks, retry_count)`
     /// tuples. Already-cached due timers are pruned without consuming `max_take`.
     /// Any remaining due timers above `max_take` stay armed for the next tick.
-    /// If fallback advertisers remain, re-arms the timer for `120 ms`
-    /// (`GRAFT_FALLBACK_DELAY`); otherwise removes the timer once fired.
-    fn take_due_graft_timers_at(
+    /// If fallback advertisers remain, re-arms the timer using
+    /// `fallback_delay_for_peer(&target)` clamped to `[120 ms, 1 s]`;
+    /// otherwise removes the timer once fired.
+    fn take_due_graft_timers_at<F>(
         &mut self,
         now: Instant,
         max_take: usize,
-    ) -> Vec<(PeerId, MessageIdType, bool, bool, u8)> {
+        mut fallback_delay_for_peer: F,
+    ) -> Vec<(PeerId, MessageIdType, bool, bool, u8)>
+    where
+        F: FnMut(&PeerId) -> Duration,
+    {
         if self.pending_graft_timers.is_empty() {
             return Vec::new();
         }
@@ -5755,9 +5775,11 @@ impl TopicState {
             let is_fallback = timer.attempted_primary;
             let retry_count = timer.retry_count;
             if let Some(next_peer) = timer.fallback_peers.pop_front() {
+                let fallback_delay = fallback_delay_for_peer(&target)
+                    .clamp(GRAFT_FALLBACK_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX);
                 timer.current_peer = next_peer;
                 timer.attempted_primary = true;
-                timer.deadline = now + GRAFT_FALLBACK_DELAY;
+                timer.deadline = now + fallback_delay;
                 fired.push((target, msg_id, is_fallback, true, retry_count));
             } else {
                 self.pending_graft_timers.remove(&msg_id);
@@ -7680,6 +7702,7 @@ fn book_topic_send_attempt_results(
     for attempt in &not_connected {
         stage_stats.clear_peer_suppression(topic, attempt.peer);
         stage_stats.record_peer_evicted_not_connected();
+        send_path.rtt_tracker.clear_srtt(&attempt.peer);
     }
     for completion in &sent {
         send_path
@@ -8561,25 +8584,31 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         self.wave2_stats.snapshot()
     }
 
-    /// Record an authoritative transport SRTT for `peer` used to size
-    /// RTT-aware primary GRAFT timers.
-    pub fn set_peer_srtt(&self, peer: PeerId, srtt: Duration) {
-        self.peer_rtt_tracker.set_srtt(peer, srtt);
+    /// Refresh `peer`'s live transport SRTT into the bounded tracker. Clears
+    /// any stale cached SRTT when the transport reports no live RTT (e.g. on
+    /// disconnect or for transports without path RTT telemetry).
+    fn refresh_peer_srtt_at(&self, peer: PeerId, now: Instant) -> Option<Duration> {
+        match self.transport.peer_rtt(peer) {
+            Some(srtt) => {
+                self.peer_rtt_tracker.set_srtt_at(peer, srtt, now);
+                Some(srtt)
+            }
+            None => {
+                self.peer_rtt_tracker.clear_srtt(&peer);
+                None
+            }
+        }
     }
 
-    /// Return the current smoothed RTT estimate for `peer`, if known.
-    #[must_use]
-    pub fn peer_srtt(&self, peer: &PeerId) -> Option<Duration> {
-        self.peer_rtt_tracker.srtt(peer)
+    #[cfg(test)]
+    fn primary_graft_delay_for_peer_at(&self, peer: &PeerId, now: Instant) -> Duration {
+        let srtt = self.refresh_peer_srtt_at(*peer, now);
+        crate::timing::compute_graft_primary_delay(srtt, Duration::from_millis(WAVE2_FAST_TICK_MS))
     }
 
-    /// Compute the RTT-aware primary GRAFT timer delay for `peer`:
-    /// `clamp(1.5 * SRTT + flush_interval, 80ms, 1s)`, or a sensible default
-    /// within `[80ms, 1s]` when `peer`'s SRTT is unknown.
-    #[must_use]
-    pub fn primary_graft_delay_for_peer(&self, peer: &PeerId) -> Duration {
-        self.peer_rtt_tracker
-            .graft_primary_delay(peer, Duration::from_millis(WAVE2_FAST_TICK_MS))
+    #[cfg(test)]
+    fn eager_after_graft_count(&self) -> u64 {
+        self.wave2_stats.eager_after_graft.load(Ordering::Relaxed)
     }
 
     fn settle_graft_state_on_eager(
@@ -8596,9 +8625,16 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .fetch_add(1, Ordering::Relaxed);
         }
         if state.take_premature_graft_on_eager(msg_id, from, now) {
-            self.wave2_stats
+            let total = self
+                .wave2_stats
                 .eager_after_graft
-                .fetch_add(1, Ordering::Relaxed);
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            debug!(
+                peer_id = %LogPeerId::from(from),
+                eager_after_graft = total,
+                "EAGER arrived from non-grafted peer after GRAFT was sent"
+            );
         }
     }
 
@@ -9797,6 +9833,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let snapshot = Arc::clone(&self.connected_peers_snapshot);
         let transport = Arc::clone(&self.transport);
         let stage_stats = Arc::clone(&self.stage_stats);
+        let rtt_tracker = Arc::clone(&self.peer_rtt_tracker);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -9809,6 +9846,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &snapshot,
                             &transport,
                             &stage_stats,
+                            &rtt_tracker,
                         )
                         .await;
                         tokio::select! {
@@ -9845,6 +9883,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             &self.connected_peers_snapshot,
             &self.transport,
             &self.stage_stats,
+            &self.peer_rtt_tracker,
         )
         .await;
     }
@@ -13321,9 +13360,32 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         topic: TopicId,
         msg_ids: Vec<MessageIdType>,
     ) -> Result<()> {
+        self.handle_ihave_admitted_at(from, topic, msg_ids, Instant::now())
+            .await
+    }
+
+    async fn handle_ihave_admitted_at(
+        &self,
+        from: PeerId,
+        topic: TopicId,
+        msg_ids: Vec<MessageIdType>,
+        now: Instant,
+    ) -> Result<()> {
         if !self.inbound_topic_accepted(&topic) {
             return Ok(());
         }
+        let use_graft_timers = !self.transport.migration.registered(topic)
+            && self.peer_supports_cap(from, key_cache::CAP_WIRE_PRUNE_GRAFT);
+        let primary_graft_delay = if use_graft_timers {
+            let srtt = self.refresh_peer_srtt_at(from, now);
+            crate::timing::compute_graft_primary_delay(
+                srtt,
+                Duration::from_millis(WAVE2_FAST_TICK_MS),
+            )
+        } else {
+            GRAFT_PRIMARY_DELAY_MIN
+        };
+
         let lock_started = Instant::now();
         let mut topics = self.topics.write_topic(&topic).await;
         self.record_stage(PubSubStage::DedupeLockAcquire, lock_started);
@@ -13332,16 +13394,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .entry(topic)
             .or_insert_with(|| self.new_topic_state());
         state.touch();
-        state.prune_deferred_iwants(Instant::now());
-
-        let now = Instant::now();
-        let use_graft_timers = !self.transport.migration.registered(topic)
-            && self.peer_supports_cap(from, key_cache::CAP_WIRE_PRUNE_GRAFT);
-        let primary_graft_delay = if use_graft_timers {
-            self.primary_graft_delay_for_peer(&from)
-        } else {
-            GRAFT_PRIMARY_DELAY_MIN
-        };
+        state.prune_deferred_iwants(now);
         let mut requested = Vec::new();
         let mut armed_graft_timers: u64 = 0;
 
@@ -14903,7 +14956,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
     /// Spawn background task to flush IHAVE batches, Wave 2 unsigned coalesced
     /// 1-hop control frames (`Critical <= 25 ms`, `Normal`/`Bulk` 300 ms), and
-    /// iroh-gossip-style GRAFT timers (`80 ms` primary / `120 ms` fallback).
+    /// RTT-aware GRAFT timers (`80 ms`–`1 s` primary / `120 ms`–`1 s` fallback).
     ///
     /// All Wave 2 per-peer sends run concurrently in a bounded `JoinSet` polled
     /// inside `tokio::select!` via a synchronous non-blocking spawner (with
@@ -15256,6 +15309,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
             }
             if !stale.is_empty() {
+                for session in &stale {
+                    send_path.rtt_tracker.clear_srtt(&session.peer);
+                }
                 if let Ok(mut cache) = key_cache.lock() {
                     for session in stale {
                         cache.forget_stale(session);
@@ -15299,10 +15355,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             for shard in topics_guard.iter_mut() {
                 for (&topic_id, state) in shard.iter_mut() {
                     // Expire up to remaining `critical_cap` due GRAFT timers
-                    // (80 ms primary / 120 ms fallback). Timers beyond the
+                    // (RTT-aware primary / fallback). Timers beyond the
                     // current slot budget stay armed for the next 20 ms tick.
                     let graft_budget = max_due_grafts.saturating_sub(due_grafts.len());
-                    let fired = state.take_due_graft_timers_at(now, graft_budget);
+                    let flush_interval = Duration::from_millis(WAVE2_FAST_TICK_MS);
+                    let fired = state.take_due_graft_timers_at(now, graft_budget, |peer| {
+                        send_path
+                            .rtt_tracker
+                            .graft_fallback_delay_at(peer, flush_interval, now)
+                    });
                     remaining_graft_timers =
                         remaining_graft_timers.saturating_add(state.pending_graft_timers.len());
                     for (peer, msg_id, is_fallback, has_more_fallbacks, retry_count) in fired {
@@ -19753,6 +19814,8 @@ mod tests {
         /// error (not classified as `not_connected`, so the peer remains in
         /// topic sets without waiting for a real timeout).
         transient_failures: Mutex<HashMap<PeerId, usize>>,
+        /// Simulated live transport SRTT per peer for GRAFT timer tests.
+        peer_rtts: Mutex<HashMap<PeerId, Duration>>,
     }
 
     /// Issue #42: transport that starts failing every send once closed —
@@ -19846,6 +19909,7 @@ mod tests {
                 stalled: Mutex::new(HashMap::new()),
                 not_connected: Mutex::new(HashMap::new()),
                 transient_failures: Mutex::new(HashMap::new()),
+                peer_rtts: Mutex::new(HashMap::new()),
             })
         }
 
@@ -19889,6 +19953,18 @@ mod tests {
                 .connected_peer_ids
                 .lock()
                 .expect("connected peers lock") = peers;
+        }
+
+        pub(super) fn set_peer_rtt(&self, peer: PeerId, srtt: Option<Duration>) {
+            let mut rtts = self.peer_rtts.lock().expect("peer rtts lock");
+            match srtt {
+                Some(rtt) => {
+                    rtts.insert(peer, rtt);
+                }
+                None => {
+                    rtts.remove(&peer);
+                }
+            }
         }
 
         pub(super) fn set_session(&self, peer: PeerId, generation: u64) {
@@ -20050,6 +20126,14 @@ mod tests {
                 .lock()
                 .expect("connected peers lock")
                 .clone()
+        }
+
+        fn peer_rtt(&self, peer: PeerId) -> Option<Duration> {
+            self.peer_rtts
+                .lock()
+                .expect("peer rtts lock")
+                .get(&peer)
+                .copied()
         }
 
         fn local_peer_id(&self) -> PeerId {
@@ -39688,9 +39772,13 @@ mod wave1_136_tests {
         );
     }
 
+    fn test_clock_epoch() -> Instant {
+        Instant::now()
+    }
+
     #[tokio::test]
     async fn wave2_graft_timers_80ms_primary_40ms_fallback_and_eager_cancel() {
-        let t0 = Instant::now();
+        let t0 = test_clock_epoch();
         let recv_key = test_signing_key();
         let p1_key = test_signing_key();
         let p2_key = test_signing_key();
@@ -39721,7 +39809,7 @@ mod wave1_136_tests {
 
         negotiate_wave2_pair(&recv, &recv_tr, &p1, &p1_tr, 1, t0).await;
         negotiate_wave2_pair(&recv, &recv_tr, &p2, &p2_tr, 1, t0).await;
-        recv.set_peer_srtt(p1.peer_id, Duration::from_millis(10));
+        recv_tr.set_peer_rtt(p1.peer_id, Some(Duration::from_millis(10)));
 
         let topic = TopicId::new([0x52; 32]);
         // Seed P2 with a cached EAGER message (with origin auth) so GRAFT repair serves verbatim.
@@ -39741,14 +39829,14 @@ mod wave1_136_tests {
         let msg_fast = key_cache_eager(&author_key, topic, 1, b"eager-arrived-fast");
         let id_fast = msg_fast.header.msg_id;
         let frames_before = recv_tr.sent_frames().len();
-        recv.handle_ihave_admitted(p1.peer_id, topic, vec![id_fast])
+        recv.handle_ihave_admitted_at(p1.peer_id, topic, vec![id_fast], t0)
             .await
             .expect("ihave fast");
         assert_eq!(recv.wave2_stats().graft_timer_armed, 1);
         assert_eq!(
             recv_tr.sent_frames().len(),
             frames_before,
-            "Wave-2 IHAVE must arm 80 ms GRAFT timer instead of immediate IWANT"
+            "Wave-2 IHAVE must arm RTT-aware GRAFT timer instead of immediate IWANT"
         );
         recv.handle_eager(p1.peer_id, topic, msg_fast)
             .await
@@ -39758,24 +39846,24 @@ mod wave1_136_tests {
             .await;
         assert_eq!(recv.wave2_stats().wire_graft_sent, 0);
 
-        // Case 2: IHAVE(id_repair) arrives from P1 (primary) then P2 (fallback).
-        let base = Instant::now();
-        recv.handle_ihave_admitted(p1.peer_id, topic, vec![id_repair])
+        // Case 2: IHAVE(id_repair) arrives from P1 (primary, 10 ms SRTT -> 80 ms) then P2 (fallback).
+        let base = t0 + Duration::from_secs(1);
+        recv.handle_ihave_admitted_at(p1.peer_id, topic, vec![id_repair], base)
             .await
             .expect("ihave primary");
-        recv.handle_ihave_admitted(p2.peer_id, topic, vec![id_repair])
+        recv.handle_ihave_admitted_at(p2.peer_id, topic, vec![id_repair], base)
             .await
             .expect("ihave fallback");
         assert_eq!(recv.wave2_stats().graft_timer_armed, 2);
 
         // Before 80 ms: nothing fires.
-        recv.drive_wave2_flush_at(base + Duration::from_millis(70), false, 2)
+        recv.drive_wave2_flush_at(base + Duration::from_millis(79), false, 2)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 0);
 
-        // At 80 ms: primary GRAFT fires to P1; fallback re-arms for +120 ms (above WAN RTT).
+        // At 80 ms: primary GRAFT fires to P1; fallback re-arms for +120 ms floor.
         let before_primary = recv_tr.sent_frames().len();
-        recv.drive_wave2_flush_at(base + Duration::from_millis(85), false, 3)
+        recv.drive_wave2_flush_at(base + Duration::from_millis(80), false, 3)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 1);
         assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
@@ -39783,14 +39871,14 @@ mod wave1_136_tests {
             .iter()
             .any(|(peer, _, wire)| *peer == p1.peer_id && control_batch::is_control_batch(wire)));
 
-        // At +100 ms after primary (185 ms): fallback has not fired yet.
-        recv.drive_wave2_flush_at(base + Duration::from_millis(185), false, 4)
+        // At +119 ms after primary (199 ms): fallback has not fired yet.
+        recv.drive_wave2_flush_at(base + Duration::from_millis(199), false, 4)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
 
-        // At +120 ms after primary (210 ms): fallback GRAFT fires to P2.
+        // At +120 ms after primary (200 ms): fallback GRAFT fires to P2.
         let before_fallback = recv_tr.sent_frames().len();
-        recv.drive_wave2_flush_at(base + Duration::from_millis(210), false, 5)
+        recv.drive_wave2_flush_at(base + Duration::from_millis(200), false, 5)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 1);
         let graft_to_p2 = recv_tr.sent_frames()[before_fallback..]
@@ -39838,14 +39926,14 @@ mod wave1_136_tests {
             .has_message(&id_repair));
         // P2 delivered the EAGER in response to our fallback GRAFT — genuine
         // repair, not a premature graft.
-        assert_eq!(recv.wave2_stats().eager_after_graft, 0);
+        assert_eq!(recv.eager_after_graft_count(), 0);
     }
 
     #[tokio::test]
-    async fn wave2_graft_primary_timer_scales_with_peer_srtt_and_clamps() {
+    async fn wave2_graft_primary_timer_scales_with_transport_srtt_and_ignores_fast_local_sends() {
         use crate::timing::GRAFT_PRIMARY_DELAY_DEFAULT;
 
-        let t0 = Instant::now();
+        let t0 = test_clock_epoch();
         let recv_key = test_signing_key();
         let low_key = test_signing_key();
         let mid_key = test_signing_key();
@@ -39894,23 +39982,33 @@ mod wave1_136_tests {
         negotiate_wave2_pair(&recv, &recv_tr, &high, &high_tr, 1, t0).await;
         negotiate_wave2_pair(&recv, &recv_tr, &unknown, &unknown_tr, 1, t0).await;
 
-        recv.set_peer_srtt(low.peer_id, Duration::from_millis(5));
-        recv.set_peer_srtt(mid.peer_id, Duration::from_millis(200));
-        recv.set_peer_srtt(high.peer_id, Duration::from_millis(1_000));
+        // Exercise production GossipTransport::peer_rtt -> PolicyTransport -> PlumtreePubSub wiring.
+        recv_tr.set_peer_rtt(low.peer_id, Some(Duration::from_millis(5)));
+        recv_tr.set_peer_rtt(mid.peer_id, Some(Duration::from_millis(200)));
+        recv_tr.set_peer_rtt(high.peer_id, Some(Duration::from_millis(1_000)));
+
+        // Record fast local fire-and-forget send durations (1 ms) for both the
+        // 200 ms WAN peer and the unknown-RTT peer: neither may collapse to 80 ms.
+        for _ in 0..10 {
+            recv.peer_rtt_tracker
+                .record_at(mid.peer_id, Duration::from_millis(1), t0);
+            recv.peer_rtt_tracker
+                .record_at(unknown.peer_id, Duration::from_millis(1), t0);
+        }
 
         assert_eq!(
-            recv.primary_graft_delay_for_peer(&low.peer_id),
+            recv.primary_graft_delay_for_peer_at(&low.peer_id, t0),
             GRAFT_PRIMARY_DELAY_MIN
         );
         assert_eq!(
-            recv.primary_graft_delay_for_peer(&mid.peer_id),
+            recv.primary_graft_delay_for_peer_at(&mid.peer_id, t0),
             Duration::from_millis(300 + WAVE2_FAST_TICK_MS)
         );
         assert_eq!(
-            recv.primary_graft_delay_for_peer(&high.peer_id),
+            recv.primary_graft_delay_for_peer_at(&high.peer_id, t0),
             GRAFT_PRIMARY_DELAY_MAX
         );
-        let unknown_delay = recv.primary_graft_delay_for_peer(&unknown.peer_id);
+        let unknown_delay = recv.primary_graft_delay_for_peer_at(&unknown.peer_id, t0);
         assert_eq!(unknown_delay, GRAFT_PRIMARY_DELAY_DEFAULT);
         assert!(unknown_delay >= GRAFT_PRIMARY_DELAY_MIN);
         assert!(unknown_delay <= GRAFT_PRIMARY_DELAY_MAX);
@@ -39918,65 +40016,206 @@ mod wave1_136_tests {
         let topic = TopicId::new([0x5a; 32]);
 
         // 1. Low SRTT (5 ms) -> clamped to 80 ms.
-        let base = Instant::now();
-        recv.handle_ihave_admitted(low.peer_id, topic, vec![[0x11; 32]])
+        let t1 = t0 + Duration::from_secs(1);
+        recv.handle_ihave_admitted_at(low.peer_id, topic, vec![[0x11; 32]], t1)
             .await
             .expect("ihave low");
-        recv.drive_wave2_flush_at(base + Duration::from_millis(70), false, 1)
+        recv.drive_wave2_flush_at(t1 + Duration::from_millis(79), false, 1)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 0);
-        recv.drive_wave2_flush_at(base + Duration::from_millis(85), false, 2)
+        recv.drive_wave2_flush_at(t1 + Duration::from_millis(80), false, 2)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 1);
 
-        // 2. Moderate SRTT (200 ms) -> 1.5 * 200 ms + 20 ms flush = 320 ms.
-        let base = Instant::now();
-        recv.handle_ihave_admitted(mid.peer_id, topic, vec![[0x22; 32]])
+        // 2. Moderate SRTT (200 ms) despite 1 ms local sends -> 1.5 * 200 ms + 20 ms = 320 ms.
+        let t2 = t1 + Duration::from_secs(2);
+        recv.handle_ihave_admitted_at(mid.peer_id, topic, vec![[0x22; 32]], t2)
             .await
             .expect("ihave mid");
-        recv.drive_wave2_flush_at(base + Duration::from_millis(300), false, 3)
+        recv.drive_wave2_flush_at(t2 + Duration::from_millis(80), false, 3)
+            .await;
+        assert_eq!(
+            recv.wave2_stats().graft_timer_primary_fired,
+            1,
+            "fast local sends to 200 ms WAN peer must not collapse delay to 80 ms"
+        );
+        recv.drive_wave2_flush_at(t2 + Duration::from_millis(319), false, 4)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 1);
-        recv.drive_wave2_flush_at(base + Duration::from_millis(325), false, 4)
+        recv.drive_wave2_flush_at(t2 + Duration::from_millis(320), false, 5)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 2);
 
         // 3. High SRTT (1000 ms) -> clamped to 1 s.
-        let base = Instant::now();
-        recv.handle_ihave_admitted(high.peer_id, topic, vec![[0x33; 32]])
+        let t3 = t2 + Duration::from_secs(2);
+        recv.handle_ihave_admitted_at(high.peer_id, topic, vec![[0x33; 32]], t3)
             .await
             .expect("ihave high");
-        recv.drive_wave2_flush_at(base + Duration::from_millis(980), false, 5)
+        recv.drive_wave2_flush_at(t3 + Duration::from_millis(999), false, 6)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 2);
-        recv.drive_wave2_flush_at(base + Duration::from_millis(1_005), false, 6)
+        recv.drive_wave2_flush_at(t3 + Duration::from_millis(1_000), false, 7)
             .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 3);
 
-        // 4. Unknown SRTT -> falls back cleanly to GRAFT_PRIMARY_DELAY_DEFAULT (250 ms).
-        let base = Instant::now();
-        recv.handle_ihave_admitted(unknown.peer_id, topic, vec![[0x44; 32]])
+        // 4. Unknown transport SRTT despite 1 ms local sends -> stays at 250 ms default.
+        let t4 = t3 + Duration::from_secs(2);
+        recv.handle_ihave_admitted_at(unknown.peer_id, topic, vec![[0x44; 32]], t4)
             .await
             .expect("ihave unknown");
+        recv.drive_wave2_flush_at(t4 + Duration::from_millis(80), false, 8)
+            .await;
+        assert_eq!(
+            recv.wave2_stats().graft_timer_primary_fired,
+            3,
+            "fast local sends to unknown-RTT peer must not collapse delay to 80 ms"
+        );
         recv.drive_wave2_flush_at(
-            base + GRAFT_PRIMARY_DELAY_DEFAULT - Duration::from_millis(15),
+            t4 + GRAFT_PRIMARY_DELAY_DEFAULT - Duration::from_millis(1),
             false,
-            7,
+            9,
         )
         .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 3);
-        recv.drive_wave2_flush_at(
-            base + GRAFT_PRIMARY_DELAY_DEFAULT + Duration::from_millis(10),
-            false,
-            8,
-        )
-        .await;
+        recv.drive_wave2_flush_at(t4 + GRAFT_PRIMARY_DELAY_DEFAULT, false, 10)
+            .await;
         assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 4);
+
+        // 5. Path change updates SRTT immediately (200 ms -> 300 ms => 470 ms).
+        let t5 = t4 + Duration::from_secs(2);
+        recv_tr.set_peer_rtt(mid.peer_id, Some(Duration::from_millis(300)));
+        recv.handle_ihave_admitted_at(mid.peer_id, topic, vec![[0x55; 32]], t5)
+            .await
+            .expect("ihave mid path change");
+        recv.drive_wave2_flush_at(t5 + Duration::from_millis(469), false, 11)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 4);
+        recv.drive_wave2_flush_at(t5 + Duration::from_millis(470), false, 12)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 5);
+
+        // 6. Disconnect snapshot refresh prunes disconnected peer's cached SRTT.
+        recv_tr.set_connected_peer_ids(vec![low.peer_id]);
+        recv_tr.set_peer_rtt(mid.peer_id, None);
+        recv.refresh_connected_peers_snapshot_for_test().await;
+        assert_eq!(recv.peer_rtt_tracker.srtt_at(&mid.peer_id, t5), None);
+        assert_eq!(
+            recv.primary_graft_delay_for_peer_at(&mid.peer_id, t5),
+            GRAFT_PRIMARY_DELAY_DEFAULT
+        );
     }
 
     #[tokio::test]
-    async fn wave2_eager_after_graft_counts_only_premature_grafts() {
-        let t0 = Instant::now();
+    async fn wave2_graft_fallback_timer_waits_for_primary_rtt_window() {
+        let t0 = test_clock_epoch();
+        let recv_key = test_signing_key();
+        let p1_key = test_signing_key();
+        let p2_key = test_signing_key();
+        let author_key = test_signing_key();
+
+        let recv_tr = RecordingTransport::new(recv_key.peer_id());
+        let p1_tr = RecordingTransport::new(p1_key.peer_id());
+        let p2_tr = RecordingTransport::new(p2_key.peer_id());
+
+        let recv = PlumtreePubSub::new_with_task_control(
+            recv_key.peer_id(),
+            Arc::clone(&recv_tr),
+            recv_key,
+            false,
+        );
+        let p1 = PlumtreePubSub::new_with_task_control(
+            p1_key.peer_id(),
+            Arc::clone(&p1_tr),
+            p1_key,
+            false,
+        );
+        let p2 = PlumtreePubSub::new_with_task_control(
+            p2_key.peer_id(),
+            Arc::clone(&p2_tr),
+            p2_key,
+            false,
+        );
+
+        negotiate_wave2_pair(&recv, &recv_tr, &p1, &p1_tr, 1, t0).await;
+        negotiate_wave2_pair(&recv, &recv_tr, &p2, &p2_tr, 1, t0).await;
+
+        // 300 ms WAN primary peer: primary delay = 470 ms, fallback delay = 470 ms.
+        recv_tr.set_peer_rtt(p1.peer_id, Some(Duration::from_millis(300)));
+        recv_tr.set_peer_rtt(p2.peer_id, Some(Duration::from_millis(300)));
+
+        let topic = TopicId::new([0x5c; 32]);
+
+        // Case A: P1 replies in 1 full RTT (300 ms after primary GRAFT).
+        // Under the old fixed 120 ms fallback delay, P2 would be grafted 180 ms
+        // before P1's reply could physically return. Now fallback waits 470 ms,
+        // so P1's reply cancels the fallback cleanly with 0 spurious fallbacks.
+        let msg_replied = key_cache_eager(&author_key, topic, 10, b"wan-primary-reply");
+        let id_replied = msg_replied.header.msg_id;
+        recv.handle_ihave_admitted_at(p1.peer_id, topic, vec![id_replied], t0)
+            .await
+            .expect("ihave p1");
+        recv.handle_ihave_admitted_at(p2.peer_id, topic, vec![id_replied], t0)
+            .await
+            .expect("ihave p2");
+
+        recv.drive_wave2_flush_at(t0 + Duration::from_millis(469), false, 1)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 0);
+
+        recv.drive_wave2_flush_at(t0 + Duration::from_millis(470), false, 2)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 1);
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
+
+        // At +120 ms (old fixed fallback) and +300 ms (1 RTT): still no fallback!
+        recv.drive_wave2_flush_at(t0 + Duration::from_millis(470 + 120), false, 3)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
+        recv.drive_wave2_flush_at(t0 + Duration::from_millis(470 + 300), false, 4)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
+
+        // P1's reply arrives at +300 ms -> cancels fallback timer cleanly.
+        recv.handle_eager(p1.peer_id, topic, msg_replied)
+            .await
+            .expect("p1 primary reply");
+        assert_eq!(recv.wave2_stats().graft_timer_cancelled_by_eager, 1);
+        recv.drive_wave2_flush_at(t0 + Duration::from_millis(470 + 500), false, 5)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
+
+        // Case B: P1 never replies -> fallback fires at primary + 470 ms (not +120 ms).
+        let t1 = t0 + Duration::from_secs(2);
+        let id_lost = [0x99; 32];
+        recv.handle_ihave_admitted_at(p1.peer_id, topic, vec![id_lost], t1)
+            .await
+            .expect("ihave p1 lost");
+        recv.handle_ihave_admitted_at(p2.peer_id, topic, vec![id_lost], t1)
+            .await
+            .expect("ihave p2 lost");
+
+        recv.drive_wave2_flush_at(t1 + Duration::from_millis(470), false, 6)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 2);
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
+
+        recv.drive_wave2_flush_at(t1 + Duration::from_millis(470 + 469), false, 7)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 0);
+
+        let before_fb = recv_tr.sent_frames().len();
+        recv.drive_wave2_flush_at(t1 + Duration::from_millis(470 + 470), false, 8)
+            .await;
+        assert_eq!(recv.wave2_stats().graft_timer_fallback_fired, 1);
+        assert!(recv_tr.sent_frames()[before_fb..]
+            .iter()
+            .any(|(peer, _, wire)| *peer == p2.peer_id && control_batch::is_control_batch(wire)));
+    }
+
+    #[tokio::test]
+    async fn wave2_eager_after_graft_counts_only_premature_grafts_and_keeps_snapshot_json_unchanged(
+    ) {
+        let t0 = test_clock_epoch();
         let recv_key = test_signing_key();
         let lazy_key = test_signing_key();
         let eager_key = test_signing_key();
@@ -40000,7 +40239,14 @@ mod wave1_136_tests {
         let eager_peer = eager_key.peer_id();
 
         negotiate_wave2_pair(&recv, &recv_tr, &lazy, &lazy_tr, 1, t0).await;
-        recv.set_peer_srtt(lazy.peer_id, Duration::from_millis(5));
+        recv_tr.set_peer_rtt(lazy.peer_id, Some(Duration::from_millis(5)));
+
+        // Public Wave2StatsSnapshot JSON must stay unchanged (no unapproved field).
+        let json = serde_json::to_value(recv.wave2_stats()).expect("serialize wave2 stats");
+        assert!(
+            json.get("eager_after_graft").is_none(),
+            "Wave2StatsSnapshot JSON must remain unchanged until approved"
+        );
 
         let topic = TopicId::new([0x5b; 32]);
 
@@ -40009,34 +40255,39 @@ mod wave1_136_tests {
         recv.handle_eager(eager_peer, topic, msg_no_graft)
             .await
             .expect("direct eager");
-        assert_eq!(recv.wave2_stats().eager_after_graft, 0);
+        assert_eq!(recv.eager_after_graft_count(), 0);
 
         // Case 2: EAGER arrives before GRAFT timer expires (cancels timer) -> 0.
         let msg_cancelled = key_cache_eager(&author_key, topic, 2, b"cancelled-before-graft");
-        recv.handle_ihave_admitted(lazy.peer_id, topic, vec![msg_cancelled.header.msg_id])
+        recv.handle_ihave_admitted_at(lazy.peer_id, topic, vec![msg_cancelled.header.msg_id], t0)
             .await
             .expect("ihave cancelled");
         recv.handle_eager(eager_peer, topic, msg_cancelled)
             .await
             .expect("eager cancels timer");
         assert_eq!(recv.wave2_stats().graft_timer_cancelled_by_eager, 1);
-        assert_eq!(recv.wave2_stats().eager_after_graft, 0);
+        assert_eq!(recv.eager_after_graft_count(), 0);
 
         // Case 3: GRAFT sent to lazy peer, then EAGER arrives from eager peer first -> +1 (once).
         let msg_premature_first = key_cache_eager(&author_key, topic, 3, b"premature-eager-first");
-        let base = Instant::now();
-        recv.handle_ihave_admitted(lazy.peer_id, topic, vec![msg_premature_first.header.msg_id])
-            .await
-            .expect("ihave premature first");
-        recv.drive_wave2_flush_at(base + Duration::from_millis(85), false, 1)
+        let t1 = t0 + Duration::from_secs(1);
+        recv.handle_ihave_admitted_at(
+            lazy.peer_id,
+            topic,
+            vec![msg_premature_first.header.msg_id],
+            t1,
+        )
+        .await
+        .expect("ihave premature first");
+        recv.drive_wave2_flush_at(t1 + Duration::from_millis(80), false, 1)
             .await;
         assert_eq!(recv.wave2_stats().wire_graft_sent, 1);
-        assert_eq!(recv.wave2_stats().eager_after_graft, 0);
+        assert_eq!(recv.eager_after_graft_count(), 0);
 
         recv.handle_eager(eager_peer, topic, msg_premature_first.clone())
             .await
             .expect("eager arrives after graft");
-        assert_eq!(recv.wave2_stats().eager_after_graft, 1);
+        assert_eq!(recv.eager_after_graft_count(), 1);
 
         // Subsequent duplicate EAGER (from lazy reply or eager peer) does not double-count.
         recv.handle_eager(lazy.peer_id, topic, msg_premature_first.clone())
@@ -40045,16 +40296,21 @@ mod wave1_136_tests {
         recv.handle_eager(eager_peer, topic, msg_premature_first)
             .await
             .expect("dup eager");
-        assert_eq!(recv.wave2_stats().eager_after_graft, 1);
+        assert_eq!(recv.eager_after_graft_count(), 1);
 
-        // Case 4: GRAFT reply from lazy peer arrives first (still 0), then in-flight
+        // Case 4: GRAFT reply from lazy peer arrives first (still 1), then in-flight
         // duplicate EAGER from eager peer arrives -> increments to 2.
         let msg_premature_dup = key_cache_eager(&author_key, topic, 4, b"premature-eager-dup");
-        let base = Instant::now();
-        recv.handle_ihave_admitted(lazy.peer_id, topic, vec![msg_premature_dup.header.msg_id])
-            .await
-            .expect("ihave premature dup");
-        recv.drive_wave2_flush_at(base + Duration::from_millis(85), false, 2)
+        let t2 = t1 + Duration::from_secs(1);
+        recv.handle_ihave_admitted_at(
+            lazy.peer_id,
+            topic,
+            vec![msg_premature_dup.header.msg_id],
+            t2,
+        )
+        .await
+        .expect("ihave premature dup");
+        recv.drive_wave2_flush_at(t2 + Duration::from_millis(80), false, 2)
             .await;
         assert_eq!(recv.wave2_stats().wire_graft_sent, 2);
 
@@ -40062,14 +40318,38 @@ mod wave1_136_tests {
             .await
             .expect("graft reply first");
         assert_eq!(
-            recv.wave2_stats().eager_after_graft,
+            recv.eager_after_graft_count(),
             1,
             "GRAFT reply from grafted peer alone must not increment eager_after_graft"
         );
         recv.handle_eager(eager_peer, topic, msg_premature_dup)
             .await
             .expect("in-flight eager arrives as duplicate");
-        assert_eq!(recv.wave2_stats().eager_after_graft, 2);
+        assert_eq!(recv.eager_after_graft_count(), 2);
+
+        // Case 5 (WAN before/after): on a 200 ms WAN link with 1 ms local sends,
+        // EAGER arriving 150 ms after IHAVE cancels the 320 ms RTT-aware timer
+        // with ZERO premature GRAFTs (whereas the old 80 ms timer fired early).
+        recv_tr.set_peer_rtt(lazy.peer_id, Some(Duration::from_millis(200)));
+        recv.peer_rtt_tracker
+            .record_at(lazy.peer_id, Duration::from_millis(1), t2);
+        let msg_wan = key_cache_eager(&author_key, topic, 5, b"wan-eager-at-150ms");
+        let t3 = t2 + Duration::from_secs(1);
+        recv.handle_ihave_admitted_at(lazy.peer_id, topic, vec![msg_wan.header.msg_id], t3)
+            .await
+            .expect("ihave wan");
+        recv.drive_wave2_flush_at(t3 + Duration::from_millis(150), false, 3)
+            .await;
+        assert_eq!(
+            recv.wave2_stats().wire_graft_sent,
+            2,
+            "200 ms WAN link must not fire premature GRAFT at 150 ms"
+        );
+        recv.handle_eager(eager_peer, topic, msg_wan)
+            .await
+            .expect("wan eager arrives at 150 ms");
+        assert_eq!(recv.wave2_stats().graft_timer_cancelled_by_eager, 2);
+        assert_eq!(recv.eager_after_graft_count(), 2);
     }
 
     #[tokio::test]
@@ -41891,7 +42171,9 @@ mod wave1_136_tests {
                 GRAFT_PRIMARY_DELAY_MIN,
                 now,
             ));
-            let fired = state.take_due_graft_timers_at(now + Duration::from_millis(100), 1);
+            let fired = state.take_due_graft_timers_at(now + Duration::from_millis(100), 1, |_| {
+                GRAFT_FALLBACK_DELAY_MIN
+            });
             assert_eq!(fired.len(), 1);
             assert_eq!(
                 state.pending_graft_timers.len(),

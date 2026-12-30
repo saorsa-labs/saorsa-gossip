@@ -17,10 +17,10 @@ fn setup_wave2_session(
     local_tr: &RecordingTransport,
     peer: PeerId,
     generation: u64,
+    now: Instant,
 ) {
     let sess = session(peer, generation);
     local_tr.set_session(peer, generation);
-    let now = Instant::now();
     let mut kc = local.key_cache.lock().expect("key_cache");
     kc.observe_session(sess, now);
     let hello = kc.next_control(sess, now).expect("hello");
@@ -39,10 +39,10 @@ fn setup_legacy_sg76_session(
     local_tr: &RecordingTransport,
     peer: PeerId,
     generation: u64,
+    now: Instant,
 ) {
     let sess = session(peer, generation);
     local_tr.set_session(peer, generation);
-    let now = Instant::now();
     let mut kc = local.key_cache.lock().expect("key_cache");
     kc.observe_session(sess, now);
     let hello = kc.next_control(sess, now).expect("hello");
@@ -51,6 +51,70 @@ fn setup_legacy_sg76_session(
     // Legacy <=0.5.97 peer acknowledges our pubkey for v3 key-cache Ref
     // encoding (~3,486 B) but never negotiates `Control::Capabilities`.
     kc.acknowledge(sess, &[local.signing_key.peer_id()]);
+}
+
+async fn flush(pubsub: &PlumtreePubSub<RecordingTransport>, rotation: &mut LateOfferRotation) {
+    PlumtreePubSub::flush_ihave_batches(
+        &pubsub.topics,
+        &pubsub.transport,
+        &pubsub.signing_key,
+        &pubsub.stage_stats,
+        &pubsub.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &pubsub.send_path_context(),
+            egress_limiter: &pubsub.egress_limiter,
+            late_rotation: rotation,
+        },
+    )
+    .await;
+}
+
+/// Queue `id` on `topic` as already advertised to `wave2_peers`, which the
+/// separate Wave-2 flush serves, so only the legacy peers gate consumption.
+async fn queue_ihave(
+    pubsub: &PlumtreePubSub<RecordingTransport>,
+    topic: TopicId,
+    id: MessageIdType,
+    wave2_peers: &[PeerId],
+) {
+    let mut topics = pubsub.topics.write_topic(&topic).await;
+    let state = topics.get_mut(&topic).expect("topic");
+    state.push_pending_ihave(id);
+    for &peer in wave2_peers {
+        state.record_ihave_handoff(&[id], peer);
+    }
+}
+
+async fn pending_ids(
+    pubsub: &PlumtreePubSub<RecordingTransport>,
+    topic: TopicId,
+) -> Vec<MessageIdType> {
+    let topics = pubsub.topics.read_topic(&topic).await;
+    let state = topics.get(&topic).expect("topic");
+    state.pending_ihave.iter().copied().collect()
+}
+
+/// Deliver every control frame `from` has due at `t` to `to`.
+fn pump(
+    from: &mut KeyCache,
+    from_session: AuthenticatedSession,
+    to: &mut KeyCache,
+    to_session: AuthenticatedSession,
+    t: Instant,
+) {
+    while let Some(ctrl) = from.next_control(from_session, t) {
+        from.control_result(from_session, &ctrl, true);
+        match ctrl {
+            Control::Hello { .. } => to.received_hello(to_session),
+            Control::Capabilities {
+                flags,
+                acked_peer_flags,
+            } => to
+                .received_capabilities(to_session, flags, acked_peer_flags)
+                .expect("capabilities accepted"),
+            _ => {}
+        }
+    }
 }
 
 #[test]
@@ -206,30 +270,254 @@ fn key_cache_handshake_recovers_from_dropped_hello_and_dropped_caps_ack() {
         "no further handshake frames after confirmation"
     );
 
-    // Case 3: Genuine legacy <=0.5.97 peer (Hello only, ignores Capabilities)
-    // sees bounded retries and then silence (no endless control spam).
+    // Case 3: both Hellos arrive but BOTH initial Capabilities are lost, so
+    // neither side knows the other speaks Wave 2. The Hello retry must prompt a
+    // re-advertisement without sending a speculative second Capabilities.
+    let mut a3 = KeyCache::default();
+    let mut b3 = KeyCache::default();
+    a3.observe_session(sa, now);
+    b3.observe_session(sb, now);
+    for (cache, s) in [(&mut a3, sa), (&mut b3, sb)] {
+        let hello = cache.next_control(s, now).expect("hello");
+        cache.control_result(s, &hello, true);
+        cache.received_hello(s);
+        let lost_caps = cache.next_control(s, now).expect("caps");
+        assert!(matches!(lost_caps, Control::Capabilities { .. }));
+        cache.control_result(s, &lost_caps, true);
+    }
+    let t = now + Duration::from_secs(1);
+    for _ in 0..3 {
+        pump(&mut a3, sa, &mut b3, sb, t);
+        pump(&mut b3, sb, &mut a3, sa, t);
+    }
+    assert!(a3.supports_cap(sa, CAP_UNSIGNED_CONTROL_V1));
+    assert!(b3.supports_cap(sb, CAP_UNSIGNED_CONTROL_V1));
+    assert!(a3.next_control(sa, t + Duration::from_secs(60)).is_none());
+    assert!(b3.next_control(sb, t + Duration::from_secs(60)).is_none());
+}
+
+#[test]
+fn key_cache_handshake_retries_are_bounded_and_legacy_safe() {
+    let now = Instant::now();
+    let peer = session(test_peer_id(2), 1);
+
+    // `hello_back`: a <=0.5.97 SG76 peer answers Hello and ignores Capabilities;
+    // a pre-SG76 peer answers nothing at all.
+    for hello_back in [true, false] {
+        let mut modern = KeyCache::default();
+        modern.observe_session(peer, now);
+        let (mut hello_at, mut caps) = (Vec::new(), 0usize);
+        for secs in 0..=120u64 {
+            while let Some(ctrl) = modern.next_control(peer, now + Duration::from_secs(secs)) {
+                modern.control_result(peer, &ctrl, true);
+                match ctrl {
+                    Control::Hello { .. } => hello_at.push(secs),
+                    Control::Capabilities { .. } => caps += 1,
+                    other => panic!("unexpected control {other:?}"),
+                }
+                if hello_back && secs == 0 && caps == 0 {
+                    modern.received_hello(peer);
+                }
+            }
+        }
+        // Initial Hello, then exactly 4 retries backing off 1, 2, 4, 8 s.
+        assert_eq!(hello_at, [0, 1, 3, 7, 15], "hello_back={hello_back}");
+        assert_eq!(
+            caps,
+            usize::from(hello_back),
+            "a legacy peer must see at most one Capabilities probe per session"
+        );
+        assert_eq!(modern.supports_v3(peer), hello_back);
+        assert!(!modern.supports_cap(peer, CAP_UNSIGNED_CONTROL_V1));
+    }
+
+    // A peer that keeps repeating unconfirmed Capabilities gets the first
+    // confirmation echo plus at most 4 repeats.
     let mut modern = KeyCache::default();
-    modern.observe_session(sa, now);
-    let h = modern.next_control(sa, now).expect("initial hello");
-    modern.control_result(sa, &h, true);
-    modern.received_hello(sa);
-    let c0 = modern.next_control(sa, now).expect("initial caps");
-    modern.control_result(sa, &c0, true);
-    let mut retries = 0usize;
-    let mut t_legacy = now;
-    for _ in 0..10 {
-        t_legacy += Duration::from_secs(16);
-        while let Some(ctrl) = modern.next_control(sa, t_legacy) {
-            modern.control_result(sa, &ctrl, true);
-            retries += 1;
+    modern.observe_session(peer, now);
+    let hello = modern.next_control(peer, now).expect("hello");
+    modern.control_result(peer, &hello, true);
+    modern
+        .received_capabilities(peer, LOCAL_WAVE2_CAPS, Some(LOCAL_WAVE2_CAPS))
+        .expect("confirmed");
+    let mut echoes = 0usize;
+    for secs in 1..=20u64 {
+        // Duplicates arriving before the echo drains share one budget unit.
+        for _ in 0..3 {
+            modern
+                .received_capabilities(peer, LOCAL_WAVE2_CAPS, None)
+                .expect("repeat");
+        }
+        while let Some(ctrl) = modern.next_control(peer, now + Duration::from_secs(secs)) {
+            modern.control_result(peer, &ctrl, true);
+            echoes += 1;
         }
     }
-    assert!(
-        (1..=5).contains(&retries),
-        "legacy peer must receive only bounded handshake retries, got {retries}"
+    assert_eq!(echoes, 5, "re-acknowledgement must be bounded");
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_session_wakes_handshake_flusher_without_waiting_for_its_tick() {
+    let key = test_signing_key();
+    let transport = RecordingTransport::new(key.peer_id());
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&transport), key, false);
+    pubsub.spawn_key_cache_control_flusher();
+    // Consume the flusher's immediate first tick; the next is 240 ms away.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let peer = test_peer_id(2);
+    transport.set_session(peer, 1);
+    pubsub.transport.wire_bytes_for_peer(
+        peer,
+        &Bytes::from_static(b"frame"),
+        TopicPriority::Normal,
     );
-    assert!(modern.supports_v3(sa));
-    assert!(!modern.supports_cap(sa, CAP_UNSIGNED_CONTROL_V1));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        transport.send_count_to(peer),
+        1,
+        "Hello must follow a new session immediately, not on the 250 ms tick"
+    );
+    let _ = pubsub.shutdown().await;
+}
+
+/// Real flusher cadence: one new message every 100 ms for 3 s, to one legacy
+/// lazy peer, on a Normal and a Critical topic.
+#[tokio::test(start_paused = true)]
+async fn legacy_flusher_coalesces_normal_to_300ms_and_keeps_critical_at_100ms() {
+    const MESSAGES: u8 = 30;
+    let key = test_signing_key();
+    let transport = RecordingTransport::new(key.peer_id());
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&transport), key, false);
+    let peer = test_peer_id(2);
+    transport.set_connected_peer_ids(vec![peer]);
+    let normal = TopicId::new([0xD1; 32]);
+    let critical = TopicId::new([0xD2; 32]);
+    pubsub
+        .admission()
+        .registry()
+        .register(critical, TopicPriority::Critical);
+    for topic in [normal, critical] {
+        let mut topics = pubsub.topics.write_topic(&topic).await;
+        let state = topics
+            .entry(topic)
+            .or_insert_with(|| pubsub.new_topic_state());
+        state.lazy_peers.insert(peer);
+    }
+    pubsub.spawn_ihave_flusher();
+    // Off the tick boundaries (start jitter is < 20 ms).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for i in 0..MESSAGES {
+        queue_ihave(&pubsub, normal, [i; 32], &[]).await;
+        queue_ihave(&pubsub, critical, [i; 32], &[]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let sent = transport.sent_messages_of_kind_to(peer, MessageKind::IHave);
+    let batches = |topic: TopicId| -> Vec<Vec<MessageIdType>> {
+        sent.iter()
+            .filter(|m| m.header.topic == topic)
+            .map(|m| postcard::from_bytes(m.payload.as_ref().expect("payload")).expect("ids"))
+            .collect()
+    };
+    let expected: Vec<MessageIdType> = (0..MESSAGES).map(|i| [i; 32]).collect();
+    let (normal_batches, critical_batches) = (batches(normal), batches(critical));
+    eprintln!(
+        "legacy cadence, {MESSAGES} messages in 3 s: normal={} frames, critical={} frames",
+        normal_batches.len(),
+        critical_batches.len()
+    );
+    assert_eq!(normal_batches.concat(), expected, "each id exactly once");
+    assert_eq!(critical_batches.concat(), expected, "each id exactly once");
+    assert_eq!(critical_batches.len(), usize::from(MESSAGES));
+    assert!(
+        (10..=11).contains(&normal_batches.len()),
+        "Normal must flush on every third 100 ms tick, got {}",
+        normal_batches.len()
+    );
+    assert!(normal_batches.iter().all(|ids| ids.len() <= 3));
+    assert!(pending_ids(&pubsub, normal).await.is_empty());
+    let _ = pubsub.shutdown().await;
+}
+
+/// A sampled legacy peer refused by the byte budget must still get its advert
+/// when the next rotating sample does not pick it.
+#[tokio::test]
+async fn budget_deferred_legacy_advert_survives_resampling() {
+    let now = Instant::now();
+    let key = test_signing_key();
+    let transport = RecordingTransport::new(key.peer_id());
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&transport), key, false);
+    let wave2_peers: Vec<PeerId> = (1..=38).map(|i| test_peer_id(100 + i)).collect();
+    let legacy_peers: Vec<PeerId> = (1..=3).map(|i| test_peer_id(200 + i)).collect();
+    let all_peers = [wave2_peers.clone(), legacy_peers.clone()].concat();
+    transport.set_connected_peer_ids(all_peers.clone());
+    for &p in &wave2_peers {
+        setup_wave2_session(&pubsub, &transport, p, 1, now);
+    }
+    for &p in &legacy_peers {
+        setup_legacy_sg76_session(&pubsub, &transport, p, 1, now);
+    }
+
+    // A tick that samples two legacy peers, followed by one that samples none.
+    let topic = TopicId::new([0xE1; 32]);
+    let (tick, sampled) = {
+        let mut topics = pubsub.topics.write_topic(&topic).await;
+        let state = topics
+            .entry(topic)
+            .or_insert_with(|| pubsub.new_topic_state());
+        state.lazy_peers.extend(all_peers);
+        let legacy_sample = |tick| -> Vec<PeerId> {
+            state
+                .sample_lazy_peers_for_wave2(topic, tick, WAVE2_D_LAZY_CAP)
+                .into_iter()
+                .filter(|p| legacy_peers.contains(p))
+                .collect()
+        };
+        (0..10_000)
+            .map(|tick| (tick, legacy_sample(tick)))
+            .find(|(tick, peers)| peers.len() == 2 && legacy_sample(tick + 1).is_empty())
+            .expect("sample pattern")
+    };
+
+    // Budget for exactly one ~3.5 KB signed frame per refill.
+    assert!(pubsub.configure_leaf_egress(Some(LeafEgressConfig {
+        soft_bytes_per_second: 0,
+        hard_bytes_per_second: 4_500,
+        burst_bytes: 4_500,
+        max_serialized_frame_bytes: 4_500,
+        policy: BytePolicy::ShedNormal,
+    })));
+    pubsub
+        .egress_limiter
+        .advance_virtual_clock_for_test(Duration::ZERO);
+
+    let id = [0xE2; 32];
+    queue_ihave(&pubsub, topic, id, &wave2_peers).await;
+    let mut rotation = LateOfferRotation {
+        legacy_lazy_sample_tick: tick,
+        ..LateOfferRotation::default()
+    };
+    flush(&pubsub, &mut rotation).await;
+    let served = |peers: &[PeerId]| peers.iter().map(|p| transport.send_count_to(*p)).sum();
+    let first: usize = served(&sampled);
+    assert_eq!(first, 1, "budget admits one of the two sampled peers");
+    assert_eq!(pending_ids(&pubsub, topic).await, [id]);
+
+    pubsub.egress_limiter.refill_one_second_for_test();
+    flush(&pubsub, &mut rotation).await;
+    for p in &sampled {
+        assert_eq!(
+            transport.send_count_to(*p),
+            1,
+            "each sampled peer must get the advert exactly once"
+        );
+    }
+    assert!(pending_ids(&pubsub, topic).await.is_empty());
 }
 
 #[tokio::test]
@@ -251,8 +539,9 @@ async fn flush_ihave_uses_unsigned_control_for_wave2_late_offers_and_retained_an
     let wave2 =
         PlumtreePubSub::new_with_task_control(wave2_id, Arc::clone(&wave2_tr), wave2_key, false);
 
-    negotiate_wave2_pair(&local, &local_tr, &wave2, &wave2_tr, 1, Instant::now()).await;
-    setup_legacy_sg76_session(&local, &local_tr, legacy_id, 1);
+    let now = Instant::now();
+    negotiate_wave2_pair(&local, &local_tr, &wave2, &wave2_tr, 1, now).await;
+    setup_legacy_sg76_session(&local, &local_tr, legacy_id, 1, now);
 
     let topic = TopicId::new([0x42; 32]);
     let msg_retained = [0x11; 32];
@@ -272,7 +561,7 @@ async fn flush_ihave_uses_unsigned_control_for_wave2_late_offers_and_retained_an
         );
         // Simulate a retained announce whose pending_ihave batch was already
         // consumed, targeting BOTH a Wave-2 peer and a legacy peer.
-        state.queue_retained_announce(msg_retained, &[wave2_id, legacy_id], Instant::now());
+        state.queue_retained_announce(msg_retained, &[wave2_id, legacy_id], now);
         state.consume_flushed_ihave_batch(&[msg_retained]);
 
         // Simulate a late_local_offer targeting the Wave-2 peer.
@@ -285,25 +574,14 @@ async fn flush_ihave_uses_unsigned_control_for_wave2_late_offers_and_retained_an
             true,
         );
         state.eager_peers.insert(wave2_id);
+        // The offer covers messages cached before its cutoff.
         state.queue_late_local_offer(wave2_id, Instant::now());
     }
 
     let before_stats = local.wave2_stats();
     let frames_before_flush = local_tr.sent_frames().len();
     let mut rotation = LateOfferRotation::default();
-    PlumtreePubSub::flush_ihave_batches(
-        &local.topics,
-        &local.transport,
-        &local.signing_key,
-        &local.stage_stats,
-        &local.outbound_budgets,
-        IhaveFlushEnv {
-            send_path: &local.send_path_context(),
-            egress_limiter: &local.egress_limiter,
-            late_rotation: &mut rotation,
-        },
-    )
-    .await;
+    flush(&local, &mut rotation).await;
 
     let wave2_frames: Vec<Bytes> = local_tr
         .sent_frames()
@@ -373,6 +651,44 @@ async fn flush_ihave_uses_unsigned_control_for_wave2_late_offers_and_retained_an
         "legacy signed IHAVE retains ML-DSA-65 signature (got {} B)",
         legacy_frames[0].len()
     );
+
+    // A registered legacy-compat topic stays signed even for a Wave-2 peer.
+    let spec = crate::compat::SignedKvTopic::new(
+        "fixture/signed-ihave-registered",
+        crate::compat::SignedKvFamily::Delta,
+        1,
+        [local_id],
+    )
+    .expect("spec");
+    let registered = spec.topic();
+    local.legacy_migration().register(spec).expect("register");
+    {
+        let mut topics = local.topics.write_topic(&registered).await;
+        let state = topics
+            .entry(registered)
+            .or_insert_with(|| local.new_topic_state());
+        let mut header = MessageHeader::new(registered, MessageKind::Eager, 10);
+        header.msg_id = msg_retained;
+        state.cache_message(
+            msg_retained,
+            Bytes::from_static(b"registered-payload"),
+            header,
+            false,
+        );
+        state.queue_retained_announce(msg_retained, &[wave2_id], now);
+        state.consume_flushed_ihave_batch(&[msg_retained]);
+    }
+    let before_registered = local_tr.sent_frames().len();
+    flush(&local, &mut rotation).await;
+    let registered_frames: Vec<Bytes> = local_tr
+        .sent_frames()
+        .into_iter()
+        .skip(before_registered)
+        .map(|(_, _, b)| b)
+        .collect();
+    assert_eq!(registered_frames.len(), 1);
+    assert!(!control_batch::is_control_batch(&registered_frames[0]));
+    assert!(registered_frames[0].len() > 3_000);
 }
 
 #[tokio::test]
@@ -393,11 +709,12 @@ async fn flush_ihave_excludes_advertising_legacy_peers_and_caps_normal_bulk_lazy
 
     let pubsub =
         PlumtreePubSub::new_with_task_control(local_id, Arc::clone(&transport), local_key, false);
+    let now = Instant::now();
     for &p in &wave2_peers {
-        setup_wave2_session(&pubsub, &transport, p, 1);
+        setup_wave2_session(&pubsub, &transport, p, 1, now);
     }
     for &p in &legacy_peers {
-        setup_legacy_sg76_session(&pubsub, &transport, p, 1);
+        setup_legacy_sg76_session(&pubsub, &transport, p, 1, now);
     }
 
     // 1. Sender/advertiser exclusion on Critical topic: excluded legacy peer is
@@ -416,7 +733,7 @@ async fn flush_ihave_excludes_advertising_legacy_peers_and_caps_normal_bulk_lazy
         for &p in &all_peers {
             state.lazy_peers.insert(p);
         }
-        state.exclude_peer_from_ihave(crit_msg, legacy_peers[0], Instant::now());
+        state.exclude_peer_from_ihave(crit_msg, legacy_peers[0], now);
         state.push_pending_ihave(crit_msg);
     }
 
@@ -424,19 +741,7 @@ async fn flush_ihave_excludes_advertising_legacy_peers_and_caps_normal_bulk_lazy
         skip_normal_bulk_lazy: true,
         ..LateOfferRotation::default()
     };
-    PlumtreePubSub::flush_ihave_batches(
-        &pubsub.topics,
-        &pubsub.transport,
-        &pubsub.signing_key,
-        &pubsub.stage_stats,
-        &pubsub.outbound_budgets,
-        IhaveFlushEnv {
-            send_path: &pubsub.send_path_context(),
-            egress_limiter: &pubsub.egress_limiter,
-            late_rotation: &mut rotation,
-        },
-    )
-    .await;
+    flush(&pubsub, &mut rotation).await;
 
     let crit_sent_legacy: Vec<PeerId> = transport
         .sent_frames()
@@ -466,58 +771,39 @@ async fn flush_ihave_excludes_advertising_legacy_peers_and_caps_normal_bulk_lazy
         for &p in &all_peers {
             state.lazy_peers.insert(p);
         }
-        state.push_pending_ihave(deferred_msg);
     }
+    queue_ihave(&pubsub, normal_topic, deferred_msg, &wave2_peers).await;
 
     let before_deferred_count = transport.sent_frames().len();
     rotation.skip_normal_bulk_lazy = true;
-    PlumtreePubSub::flush_ihave_batches(
-        &pubsub.topics,
-        &pubsub.transport,
-        &pubsub.signing_key,
-        &pubsub.stage_stats,
-        &pubsub.outbound_budgets,
-        IhaveFlushEnv {
-            send_path: &pubsub.send_path_context(),
-            egress_limiter: &pubsub.egress_limiter,
-            late_rotation: &mut rotation,
-        },
-    )
-    .await;
+    flush(&pubsub, &mut rotation).await;
     assert_eq!(
         transport.sent_frames().len(),
         before_deferred_count,
         "Normal/Bulk legacy lazy peers must wait for the 300 ms coalesced tick"
     );
+    assert_eq!(
+        pending_ids(&pubsub, normal_topic).await,
+        [deferred_msg],
+        "a skipped tick must keep the batch pending"
+    );
 
     // Now drive 100 Normal/Bulk messages through the 300 ms flush tick and
     // measure signed IHAVE frames & bytes vs the uncapped 300-frame baseline.
-    let baseline_frames_before = transport.sent_frames().len();
     rotation.skip_normal_bulk_lazy = false;
+    flush(&pubsub, &mut rotation).await;
+    assert!(
+        pending_ids(&pubsub, normal_topic).await.is_empty(),
+        "the coalesced tick must hand off and consume the deferred batch"
+    );
+    let baseline_frames_before = transport.sent_frames().len();
     for i in 0u8..100 {
         let mut id = [0u8; 32];
         id[0] = i;
         id[1] = 0x55;
-        {
-            let mut topics = pubsub.topics.write_topic(&normal_topic).await;
-            let state = topics.get_mut(&normal_topic).expect("normal topic");
-            state.pending_ihave.clear();
-            state.ihave_advertised.clear();
-            state.push_pending_ihave(id);
-        }
-        PlumtreePubSub::flush_ihave_batches(
-            &pubsub.topics,
-            &pubsub.transport,
-            &pubsub.signing_key,
-            &pubsub.stage_stats,
-            &pubsub.outbound_budgets,
-            IhaveFlushEnv {
-                send_path: &pubsub.send_path_context(),
-                egress_limiter: &pubsub.egress_limiter,
-                late_rotation: &mut rotation,
-            },
-        )
-        .await;
+        queue_ihave(&pubsub, normal_topic, id, &wave2_peers).await;
+        flush(&pubsub, &mut rotation).await;
+        assert!(pending_ids(&pubsub, normal_topic).await.is_empty());
     }
 
     let sent_after: Vec<(PeerId, usize)> = transport
@@ -539,6 +825,10 @@ async fn flush_ihave_excludes_advertising_legacy_peers_and_caps_normal_bulk_lazy
     assert!(
         total_legacy_frames > 0 && total_legacy_frames <= 80,
         "expected ~44 signed frames (vs 300 uncapped), got {total_legacy_frames} ({total_legacy_bytes} B)"
+    );
+    assert!(
+        sent_after.iter().all(|(_, len)| *len > 3_000),
+        "legacy peers must still receive signed IHAVEs"
     );
     for (idx, count) in per_legacy_counts.iter().enumerate() {
         assert!(

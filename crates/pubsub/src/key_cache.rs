@@ -48,6 +48,10 @@ const CONTROL_REFILL_PER_SEC: f64 = 4.0;
 /// confirmation echo is dropped in flight (e.g. connect/generation race or
 /// UDP loss). Backoff doubles per attempt (1 s, 2 s, 4 s, 8 s) and stops
 /// cleanly so genuine pre-SG76 or legacy `<= 0.5.97` peers are never spammed.
+/// Such a peer sees at most this many extra `Hello`s per generation, and never
+/// a second `Capabilities` probe: until a peer has proved it speaks
+/// `Capabilities`, only `Hello` (which every SG76 peer understands and treats
+/// as idempotent) is retried.
 const MAX_HANDSHAKE_RETRIES: u8 = 4;
 const HANDSHAKE_RETRY_BASE: Duration = Duration::from_secs(1);
 
@@ -811,6 +815,7 @@ impl KeyCache {
                     if !state.caps_ack_sent {
                         state.caps_ack_queued = true;
                     } else if acked_peer_flags.is_none()
+                        && !state.caps_ack_queued
                         && !state.caps_ack_pending
                         && state.caps_reack_count < MAX_HANDSHAKE_RETRIES
                     {
@@ -829,6 +834,18 @@ impl KeyCache {
     pub(crate) fn received_hello(&mut self, session: AuthenticatedSession) {
         if let Some(state) = self.sessions.get_mut(&session.peer) {
             if state.generation == session.generation {
+                // Only a retry-aware peer repeats Hello: it is missing our
+                // Hello or our Capabilities. Re-advertise, within the retry
+                // budget, in case both sides' Capabilities were lost.
+                if state.hello_received
+                    && state.caps_sent
+                    && !state.caps_received
+                    && !state.caps_pending
+                    && state.caps_retries < MAX_HANDSHAKE_RETRIES
+                {
+                    state.caps_sent = false;
+                    state.caps_retries = state.caps_retries.saturating_add(1);
+                }
                 state.hello_received = true;
             }
         }
@@ -1184,38 +1201,41 @@ impl KeyCache {
         if self.local_caps != 0
             && state.caps_sent
             && !state.peer_acked_our_caps
+            && !state.hello_pending
             && !state.caps_pending
             && !state.caps_ack_pending
-            && state.caps_retries < MAX_HANDSHAKE_RETRIES
-            && state.caps_last_sent_at.is_some_and(|last| {
-                now.saturating_duration_since(last) >= handshake_retry_delay(state.caps_retries)
-            })
         {
-            // If we received the peer's Hello but still have not seen any
-            // Capabilities from it, our own initial Hello may have been lost on
-            // a connect race, leaving an unmodified v0.7.13 peer blocked on
-            // `!hello_received`. Re-send Hello once before retrying Capabilities.
-            if !state.caps_received && !state.hello_pending && state.hello_retries == 0 {
-                if !state.consume_token(now) {
-                    return None;
-                }
+            // Until the peer has sent Capabilities it may be a genuine legacy
+            // peer, which must see at most one Capabilities probe per session.
+            // Retry Hello instead: that unblocks a v0.7.13 peer which lost our
+            // first Hello, and prompts a retry-aware peer to re-advertise.
+            let probe_hello = !state.caps_received;
+            let retries = if probe_hello {
+                state.hello_retries
+            } else {
+                state.caps_retries
+            };
+            let last_sent = state.hello_last_sent_at.max(state.caps_last_sent_at);
+            let due = retries < MAX_HANDSHAKE_RETRIES
+                && last_sent.is_some_and(|last| {
+                    now.saturating_duration_since(last) >= handshake_retry_delay(retries)
+                });
+            if !due || !state.consume_token(now) {
+                return None;
+            }
+            if probe_hello {
                 state.hello_pending = true;
                 state.hello_retries = state.hello_retries.saturating_add(1);
                 state.hello_last_sent_at = Some(now);
-                state.caps_last_sent_at = Some(now);
                 return Some(Control::Hello { key_ref_version: 1 });
-            }
-            if !state.consume_token(now) {
-                return None;
             }
             state.caps_retries = state.caps_retries.saturating_add(1);
             state.caps_last_sent_at = Some(now);
-            // First retry echoes peer_caps if already received so a lost ack
-            // heals in 1 RTT (including against unmodified peers). Later
-            // retries send `acked_peer_flags: None` so patched peers re-send a
-            // lost confirmation echo.
-            let acked_peer_flags =
-                (state.caps_retries == 1 && state.caps_received).then_some(state.peer_caps);
+            // The first retry repeats our confirmation echo, which heals a
+            // lost echo even against an unmodified peer. Later retries send
+            // `acked_peer_flags: None`, which asks a retry-aware peer to
+            // repeat its own echo.
+            let acked_peer_flags = (state.caps_retries == 1).then_some(state.peer_caps);
             if acked_peer_flags.is_some() {
                 state.caps_ack_pending = true;
             } else {

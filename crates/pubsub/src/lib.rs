@@ -4955,6 +4955,11 @@ struct TopicState {
     pending_ihave: VecDeque<MessageIdType>,
     /// Successful IHAVE handoffs, bounded by `pending_ihave` membership.
     ihave_advertised: HashMap<MessageIdType, HashSet<PeerId>>,
+    /// Legacy lazy peers sampled for a Normal/Bulk IHAVE that has not been
+    /// handed off yet (byte budget, busy permit, failed send). They stay in
+    /// every later sample until served, so resampling cannot drop the advert.
+    /// Pruned to current legacy `lazy_peers` at each sample.
+    legacy_ihave_owed: HashSet<PeerId>,
     /// Cursor-only catch-up offers for currently connected peers. Message ids
     /// remain owned by the bounded cache and are derived again on each retry.
     late_local_offers: HashMap<PeerId, LateLocalOffer>,
@@ -5348,6 +5353,7 @@ impl TopicState {
             ),
             pending_ihave: VecDeque::new(),
             ihave_advertised: HashMap::new(),
+            legacy_ihave_owed: HashSet::new(),
             late_local_offers: HashMap::new(),
             stranded_ihave: Vec::new(),
             lazy_withheld: Vec::new(),
@@ -6219,6 +6225,9 @@ impl TopicState {
         let ids: HashSet<MessageIdType> = batch.iter().copied().collect();
         self.pending_ihave.retain(|id| !ids.contains(id));
         self.ihave_advertised.retain(|id, _| !ids.contains(id));
+        if self.pending_ihave.is_empty() {
+            self.legacy_ihave_owed.clear();
+        }
         if let Some(excluded) = self.ihave_excluded_peers.as_mut() {
             for id in batch {
                 excluded.pop(id);
@@ -15945,11 +15954,30 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 && unregistered
                                 && state.lazy_peers.len() > WAVE2_D_LAZY_CAP
                             {
-                                let lazy_selected = state.sample_lazy_peers_for_wave2(
+                                let mut lazy_selected = state.sample_lazy_peers_for_wave2(
                                     *topic_id,
                                     env.late_rotation.legacy_lazy_sample_tick,
                                     WAVE2_D_LAZY_CAP,
                                 );
+                                // Peers still owed an earlier sampled advert
+                                // join this sample on top of the cap.
+                                let lazy_peers = &state.lazy_peers;
+                                state.legacy_ihave_owed.retain(|peer| {
+                                    lazy_peers.contains(peer)
+                                        && !transport.supports_unsigned_control_v1(*peer)
+                                });
+                                for peer in state.legacy_ihave_owed.iter().copied() {
+                                    if !lazy_selected.contains(&peer) {
+                                        lazy_selected.push(peer);
+                                    }
+                                }
+                                for peer in lazy_selected.iter().copied() {
+                                    if !transport.supports_unsigned_control_v1(peer)
+                                        && state.ihave_target_pending(&batch, peer)
+                                    {
+                                        state.legacy_ihave_owed.insert(peer);
+                                    }
+                                }
                                 let selected_set: HashSet<PeerId> =
                                     lazy_selected.iter().copied().collect();
                                 for peer in lazy_selected {
@@ -15991,6 +16019,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     .all(|id| state.is_peer_excluded_from_ihave(id, *peer, now))
                                 {
                                     state.record_ihave_handoff(&batch, *peer);
+                                    state.legacy_ihave_owed.remove(peer);
                                     false
                                 } else {
                                     true
@@ -16052,6 +16081,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             }
                             for &peer in &legacy_targets {
                                 state.record_ihave_handoff(&v3_ids, peer);
+                                if !state.ihave_target_pending(&non_v3_batch, peer) {
+                                    state.legacy_ihave_owed.remove(&peer);
+                                }
                             }
                             cb_targets.retain(|peer| state.ihave_target_pending(&batch, *peer));
                             legacy_targets
@@ -16775,6 +16807,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         state.record_lazy_withheld_advertised(&batch, &advertised_peers);
                         for peer in advertised_peers {
                             state.record_ihave_handoff(&batch, peer);
+                            state.legacy_ihave_owed.remove(&peer);
                             state.record_stranded_ihave_advertised(&batch, peer);
                         }
                         if is_non_final_cb
@@ -16792,7 +16825,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             };
                         if handed_off_count > 0 {
                             for peer in &unsampled_legacy {
-                                state.record_ihave_handoff(consume_batch, *peer);
+                                // A peer that finished Wave-2 negotiation
+                                // during the send now belongs to that path.
+                                if !transport.supports_unsigned_control_v1(*peer) {
+                                    state.record_ihave_handoff(consume_batch, *peer);
+                                }
                             }
                         }
                         let cb_sibling_incomplete = matches!(partition_union, Some((_, _, true)))
@@ -35009,8 +35046,9 @@ mod tests {
                 .iter()
                 .next()
                 .expect("degree-two mesh leaves one lazy peer");
-            let mut cooling = PeerCoolingState::new(Instant::now());
-            cooling.suppressed_until = Some(Instant::now() + Duration::from_secs(60));
+            let now = Instant::now();
+            let mut cooling = PeerCoolingState::new(now);
+            cooling.suppressed_until = Some(now + Duration::from_secs(60));
             cooling.timeout_count = 3;
             state.peer_cooling.insert(preferred, cooling);
             preferred
@@ -35295,20 +35333,21 @@ mod tests {
                 .iter()
                 .next()
                 .expect("degree-two mesh leaves one lazy peer");
+            let now = Instant::now();
             state.outstanding_iwants.insert(
                 msg_id,
                 OutstandingIwant {
                     peer: preferred,
-                    requested_at: Instant::now(),
+                    requested_at: now,
                     retry_pending: true,
                     failures: 2,
-                    retry_not_before: Some(Instant::now() + Duration::from_secs(5)),
+                    retry_not_before: Some(now + Duration::from_secs(5)),
                 },
             );
             state.deferred_iwants.push(DeferredIwant {
                 peer: preferred,
                 msg_ids: vec![msg_id],
-                requested_at: Instant::now(),
+                requested_at: now,
             });
             preferred
         };
@@ -38286,14 +38325,15 @@ mod tests {
             state.eager_peers.insert(target);
             // Hand-arm active suppression — the pipeline's post-threshold
             // state, without paying five real per-peer timeouts.
+            let now = Instant::now();
             state.peer_cooling.insert(
                 target,
                 PeerCoolingState {
-                    timeout_window_started: Instant::now(),
+                    timeout_window_started: now,
                     timeout_count: 0,
-                    suppressed_until: Some(Instant::now() + PEER_SUPPRESSION_COOLDOWN),
+                    suppressed_until: Some(now + PEER_SUPPRESSION_COOLDOWN),
                     cooldown: PEER_SUPPRESSION_COOLDOWN,
-                    last_suppressed_at: Some(Instant::now()),
+                    last_suppressed_at: Some(now),
                     last_suppression_timeout_count: PEER_TIMEOUT_THRESHOLD,
                     recovery_probe_in_flight: false,
                     recovery_probe_id: None,
@@ -38490,14 +38530,15 @@ mod tests {
             let mut topics = pubsub.topics.write_topic(&topic).await;
             let state = topics.entry(topic).or_insert_with(TopicState::new);
             state.eager_peers.insert(target);
+            let now = Instant::now();
             state.peer_cooling.insert(
                 target,
                 PeerCoolingState {
-                    timeout_window_started: Instant::now(),
+                    timeout_window_started: now,
                     timeout_count: 0,
-                    suppressed_until: Some(Instant::now() + PEER_SUPPRESSION_COOLDOWN),
+                    suppressed_until: Some(now + PEER_SUPPRESSION_COOLDOWN),
                     cooldown: PEER_SUPPRESSION_COOLDOWN,
-                    last_suppressed_at: Some(Instant::now()),
+                    last_suppressed_at: Some(now),
                     last_suppression_timeout_count: PEER_TIMEOUT_THRESHOLD,
                     recovery_probe_in_flight: false,
                     recovery_probe_id: None,

@@ -63,9 +63,13 @@ fn live_bytes_of<T>(build: impl FnOnce() -> T) -> (T, usize) {
     (value, held.unsigned_abs())
 }
 
+fn id(index: usize) -> [u8; 32] {
+    *blake3::hash(&index.to_le_bytes()).as_bytes()
+}
+
 fn one_message_topic(index: usize) -> TopicState {
     let payload = Bytes::from(index.to_le_bytes().to_vec());
-    let msg_id: MessageIdType = *blake3::hash(&payload).as_bytes();
+    let msg_id = id(index);
     let header = MessageHeader {
         version: 1,
         payload_hash: None,
@@ -83,8 +87,40 @@ fn one_message_topic(index: usize) -> TopicState {
     state
 }
 
-#[test]
-fn one_message_topic_state_stays_small() {
+/// A one-message topic that has also touched every other per-topic LRU table.
+fn all_tables_topic(index: usize) -> TopicState {
+    let mut state = one_message_topic(index);
+    let now = state.last_activity;
+    let msg_id = id(index);
+    let peer = PeerId::new(msg_id);
+
+    state.record_replay_dropped_id(msg_id, false);
+    state.record_v3_seen_id(msg_id, false, now);
+    state.exclude_peer_from_ihave(msg_id, peer, now);
+    assert!(state.claim_idontwant_emit(msg_id, now));
+    state.record_peer_dont_want(peer, msg_id, now);
+    assert!(state.allow_duplicate_from_peer(peer, now));
+
+    // Every table must hold an entry, or the measurement misses it.
+    assert_eq!(state.message_cache.lru.len(), 1);
+    assert_eq!(state.replay_cache.len(), 1);
+    assert_eq!(state.replay_dropped_ids.len(), 1);
+    assert_eq!(len_and_cap(&state.v3_seen_ids).0, 1);
+    assert_eq!(len_and_cap(&state.ihave_excluded_peers).0, 1);
+    assert_eq!(len_and_cap(&state.sent_idontwant).0, 1);
+    assert_eq!(len_and_cap(&state.peer_dont_want).0, 1);
+    assert_eq!(len_and_cap(&state.signer_dup_buckets).0, 1);
+    state
+}
+
+/// `(len, cap)` of a lazy table; `(0, 0)` while it is unallocated.
+fn len_and_cap<K: std::hash::Hash + Eq, V>(table: &Option<LruCache<K, V>>) -> (usize, usize) {
+    table
+        .as_ref()
+        .map_or((0, 0), |lru| (lru.len(), lru.cap().get()))
+}
+
+fn assert_topics_stay_small(label: &str, build: fn(usize) -> TopicState) {
     const TOPICS: usize = 1_000;
     // XX-312 requires under 64 KB and targets under 8 KB; hold the target.
     const MAX_BYTES_PER_TOPIC: usize = 8 * 1024;
@@ -94,43 +130,92 @@ fn one_message_topic_state_stays_small() {
     assert_eq!(probe_bytes, 4_096);
 
     // The Vec's own buffer is counted, so the inline struct size is included.
-    let (topics, held) = live_bytes_of(|| {
-        (0..TOPICS)
-            .map(one_message_topic)
-            .collect::<Vec<TopicState>>()
-    });
+    let (topics, held) = live_bytes_of(|| (0..TOPICS).map(build).collect::<Vec<TopicState>>());
     let per_topic = held / topics.len();
-    println!("XX-312 M1: {per_topic} heap bytes per one-message TopicState");
+    println!("XX-312 M1: {per_topic} heap bytes per TopicState ({label})");
 
-    assert!(per_topic > 0);
     assert!(
         per_topic < MAX_BYTES_PER_TOPIC,
-        "{per_topic} heap bytes per one-message TopicState, limit {MAX_BYTES_PER_TOPIC}"
+        "{per_topic} heap bytes per TopicState ({label}), limit {MAX_BYTES_PER_TOPIC}"
     );
 }
 
 #[test]
-fn sparse_topic_tables_keep_their_caps_and_lru_eviction() {
+fn one_message_topic_state_stays_small() {
+    assert_topics_stay_small("one message", one_message_topic);
+}
+
+#[test]
+fn topic_state_using_every_lru_table_stays_small() {
+    assert_topics_stay_small("all LRU tables", all_tables_topic);
+}
+
+#[test]
+fn sparse_replay_tables_keep_their_caps_and_lru_eviction() {
+    const CAP: usize = REPLAY_CACHE_MAX_ENTRIES;
     let mut state = TopicState::new();
     assert_eq!(state.message_cache.lru.cap().get(), MAX_CACHE_SIZE);
-    assert_eq!(state.replay_cache.cap().get(), REPLAY_CACHE_MAX_ENTRIES);
-    assert_eq!(
-        state.replay_dropped_ids.cap().get(),
-        REPLAY_CACHE_MAX_ENTRIES
-    );
+    assert_eq!(state.replay_cache.cap().get(), CAP);
+    assert_eq!(state.replay_dropped_ids.cap().get(), CAP);
 
-    let id = |index: usize| *blake3::hash(&index.to_le_bytes()).as_bytes();
-    for index in 0..=REPLAY_CACHE_MAX_ENTRIES {
+    for index in 0..CAP {
         assert!(!state.is_payload_replay(&index.to_le_bytes()));
         state.record_replay_dropped_id(id(index), false);
     }
+    // Refresh the oldest entry, then overflow by one: entry 1 must go instead.
+    assert!(state.is_payload_replay(&0_usize.to_le_bytes()));
+    state.record_replay_dropped_id(id(0), false);
+    assert!(!state.is_payload_replay(&CAP.to_le_bytes()));
+    state.record_replay_dropped_id(id(CAP), false);
 
-    // One past the cap evicts exactly the oldest entry. `message_cache` has its
-    // own count, byte and age eviction tests.
-    assert_eq!(state.replay_cache.len(), REPLAY_CACHE_MAX_ENTRIES);
-    assert_eq!(state.replay_dropped_ids.len(), REPLAY_CACHE_MAX_ENTRIES);
-    assert!(!state.replay_cache.contains(&id(0)));
-    assert!(!state.replay_dropped_ids.contains(&id(0)));
-    assert!(state.replay_cache.contains(&id(1)));
-    assert!(state.replay_dropped_ids.contains(&id(1)));
+    assert_eq!(state.replay_cache.len(), CAP);
+    assert_eq!(state.replay_dropped_ids.len(), CAP);
+    for (index, kept) in [(0, true), (1, false), (2, true), (CAP, true)] {
+        assert_eq!(state.replay_cache.contains(&id(index)), kept);
+        assert_eq!(state.replay_dropped_ids.contains(&id(index)), kept);
+    }
+}
+
+#[test]
+fn sparse_lazy_tables_keep_their_caps() {
+    let mut state = TopicState::new();
+    let now = state.last_activity;
+    let peer = PeerId::new(id(0));
+
+    for index in 0..=V3_SEEN_CACHE_CAPACITY {
+        state.record_v3_seen_id(id(index), false, now);
+    }
+    for index in 0..=MAX_PENDING_IHAVE {
+        state.exclude_peer_from_ihave(id(index), peer, now);
+    }
+    for index in 0..=MAX_IDONTWANT_ENTRIES_PER_TOPIC {
+        assert!(state.claim_idontwant_emit(id(index), now));
+        state.record_peer_dont_want(peer, id(index), now);
+    }
+    for index in 0..=SIGNER_DUP_BUCKET_CAPACITY {
+        assert!(state.allow_duplicate_from_peer(PeerId::new(id(index)), now));
+    }
+
+    // One past the cap: each table is full, not larger.
+    let full = |cap: usize| (cap, cap);
+    assert_eq!(
+        len_and_cap(&state.v3_seen_ids),
+        full(V3_SEEN_CACHE_CAPACITY)
+    );
+    assert_eq!(
+        len_and_cap(&state.ihave_excluded_peers),
+        full(MAX_PENDING_IHAVE)
+    );
+    assert_eq!(
+        len_and_cap(&state.sent_idontwant),
+        full(MAX_IDONTWANT_ENTRIES_PER_TOPIC)
+    );
+    assert_eq!(
+        len_and_cap(&state.peer_dont_want),
+        full(MAX_IDONTWANT_ENTRIES_PER_TOPIC)
+    );
+    assert_eq!(
+        len_and_cap(&state.signer_dup_buckets),
+        full(SIGNER_DUP_BUCKET_CAPACITY)
+    );
 }

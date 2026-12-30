@@ -4186,8 +4186,7 @@ struct BoundedMessageCache {
 impl BoundedMessageCache {
     fn new(max_count: NonZeroUsize, max_bytes: usize, max_age: Duration) -> Self {
         Self {
-            // `sparse`: same cap and eviction as `new`, but the table grows with
-            // use instead of being preallocated for every topic (XX-312).
+            // Not `new`: it preallocates the full cap per topic (XX-312).
             lru: LruCache::sparse(max_count),
             total_bytes: 0,
             max_count,
@@ -5338,8 +5337,8 @@ impl TopicState {
             eager_reply_claims: HashMap::new(),
             peer_scores: HashMap::new(),
             subscribers: Vec::new(),
-            // `sparse`: preallocating these two costs about 557 KB for every
-            // topic, however few messages it carries (XX-312).
+            // Per-topic LRUs, here and lazy below, use `sparse`, not `new`:
+            // `new` preallocates the full cap per topic (XX-312).
             replay_cache: LruCache::sparse(replay_cache_capacity()),
             replay_dropped_ids: LruCache::sparse(replay_cache_capacity()),
             replay_ttl: Duration::from_secs(REPLAY_CACHE_TTL_SECS),
@@ -5499,7 +5498,7 @@ impl TopicState {
     /// strictly covering the `300 s + 60 s` signed freshness window).
     fn record_v3_seen_id(&mut self, msg_id: MessageIdType, refused: bool, now: Instant) {
         self.v3_seen_ids
-            .get_or_insert_with(|| LruCache::new(nonzero_capacity(V3_SEEN_CACHE_CAPACITY)))
+            .get_or_insert_with(|| LruCache::sparse(nonzero_capacity(V3_SEEN_CACHE_CAPACITY)))
             .put(msg_id, (now, refused));
     }
 
@@ -5519,7 +5518,7 @@ impl TopicState {
     fn allow_duplicate_from_peer(&mut self, from: PeerId, now: Instant) -> bool {
         let buckets = self
             .signer_dup_buckets
-            .get_or_insert_with(|| LruCache::new(nonzero_capacity(SIGNER_DUP_BUCKET_CAPACITY)));
+            .get_or_insert_with(|| LruCache::sparse(nonzero_capacity(SIGNER_DUP_BUCKET_CAPACITY)));
         if let Some(bucket) = buckets.get_mut(&from) {
             return bucket.allow(now);
         }
@@ -5534,7 +5533,9 @@ impl TopicState {
     /// so `IDONTWANT` traffic never evicts `ihave_excluded_peers`.
     fn record_peer_dont_want(&mut self, peer: PeerId, msg_id: MessageIdType, now: Instant) {
         self.peer_dont_want
-            .get_or_insert_with(|| LruCache::new(nonzero_capacity(MAX_IDONTWANT_ENTRIES_PER_TOPIC)))
+            .get_or_insert_with(|| {
+                LruCache::sparse(nonzero_capacity(MAX_IDONTWANT_ENTRIES_PER_TOPIC))
+            })
             .put((peer, msg_id), now);
     }
 
@@ -5551,7 +5552,7 @@ impl TopicState {
     /// window; returns `true` iff this caller should emit `IDONTWANT`.
     fn claim_idontwant_emit(&mut self, msg_id: MessageIdType, now: Instant) -> bool {
         let cache = self.sent_idontwant.get_or_insert_with(|| {
-            LruCache::new(nonzero_capacity(MAX_IDONTWANT_ENTRIES_PER_TOPIC))
+            LruCache::sparse(nonzero_capacity(MAX_IDONTWANT_ENTRIES_PER_TOPIC))
         });
         if cache
             .peek(&msg_id)
@@ -5570,7 +5571,7 @@ impl TopicState {
     fn exclude_peer_from_ihave(&mut self, msg_id: MessageIdType, peer: PeerId, now: Instant) {
         let cache = self
             .ihave_excluded_peers
-            .get_or_insert_with(|| LruCache::new(nonzero_capacity(MAX_PENDING_IHAVE)));
+            .get_or_insert_with(|| LruCache::sparse(nonzero_capacity(MAX_PENDING_IHAVE)));
         if let Some((recorded_at, peers)) = cache.get_mut(&msg_id) {
             if now.saturating_duration_since(*recorded_at) >= IHAVE_EXCLUSION_TTL {
                 peers.clear();

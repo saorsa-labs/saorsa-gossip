@@ -36,6 +36,9 @@ mod single_sig;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod single_sig_tests;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod sticky_prune_tests;
 pub mod timing;
 #[cfg(test)]
 mod topic_memory_tests;
@@ -252,6 +255,14 @@ const MAX_PREFERRED_EAGER_PEERS: usize = 8;
 /// Wave 1 (#136): backoff after duplicate-triggered local PRUNE so the 30 s
 /// `maintain_degree_at` pass does not immediately re-graft a redundant eager peer.
 const DUPLICATE_PRUNE_BACKOFF: Duration = Duration::from_secs(10);
+
+/// How long after a PRUNE its unserved backoff may still be resumed on a new
+/// connection (XX-316 P1 #8). Measured from the PRUNE itself and never
+/// extended by a reconnect, so a flapping peer cannot be held forever.
+const PRUNE_MEMORY_TTL: Duration = Duration::from_secs(300);
+
+/// Per-topic bound on disconnected peers with a remembered PRUNE backoff.
+const MAX_PARKED_PRUNES_PER_TOPIC: usize = 256;
 
 /// Per-peer budget for an EAGER republish / IHAVE flush send.
 ///
@@ -2898,7 +2909,7 @@ async fn refresh_connected_peers_snapshot_once<T: GossipTransport + 'static>(
 
             let eager_pruned = eager_before.saturating_sub(state.eager_peers.len());
             let lazy_pruned = lazy_before.saturating_sub(state.lazy_peers.len());
-            let removed_cooling = state.clear_disconnected_peer_cooling(&connected);
+            let removed_cooling = state.clear_disconnected_peer_cooling(&connected, now);
             for peer in &removed_cooling {
                 stage_stats.clear_peer_suppression(*topic, *peer);
             }
@@ -4995,6 +5006,22 @@ const fn nonzero_capacity(capacity: usize) -> NonZeroUsize {
     }
 }
 
+/// Eager re-graft hold for a connected peer after a PRUNE.
+#[derive(Clone, Copy, Debug)]
+struct PruneBackoff {
+    /// The peer stays out of the eager set until this instant.
+    until: Instant,
+    /// Absolute end of this PRUNE's effect, across every reconnect.
+    forget_at: Instant,
+}
+
+/// The unserved part of a [`PruneBackoff`] while its peer is disconnected.
+#[derive(Clone, Copy, Debug)]
+struct ParkedPrune {
+    remaining: Duration,
+    forget_at: Instant,
+}
+
 struct TopicState {
     /// Spanning tree peers (forward EAGER)
     eager_peers: HashSet<PeerId>,
@@ -5088,9 +5115,13 @@ struct TopicState {
     last_activity: Instant,
     /// Send-side timeout/cooldown state keyed by peer for this topic.
     peer_cooling: HashMap<PeerId, PeerCoolingState>,
-    /// Wave 1 (#136): peers recently demoted on duplicate receipt are held out
-    /// of eager re-graft until the deadline expires (`DUPLICATE_PRUNE_BACKOFF`).
-    prune_backoff: HashMap<PeerId, Instant>,
+    /// Wave 1 (#136): peers recently demoted by a wire PRUNE or on duplicate
+    /// receipt are held out of eager re-graft until the deadline expires (`DUPLICATE_PRUNE_BACKOFF`).
+    prune_backoff: HashMap<PeerId, PruneBackoff>,
+    /// Unserved `prune_backoff` of disconnected peers, resumed when the peer
+    /// rejoins the topic. At most `MAX_PARKED_PRUNES_PER_TOPIC` entries, each
+    /// dropped `PRUNE_MEMORY_TTL` after its PRUNE.
+    parked_prunes: HashMap<PeerId, ParkedPrune>,
     /// Last score-driven eager replacement pass.
     last_opportunistic_graft: Option<Instant>,
     /// Local publishes whose eligible eager fan-out set was empty (issue
@@ -5456,6 +5487,7 @@ impl TopicState {
             last_activity: Instant::now(),
             peer_cooling: HashMap::new(),
             prune_backoff: HashMap::new(),
+            parked_prunes: HashMap::new(),
             last_opportunistic_graft: None,
             zero_fanout_publishes: 0,
             last_zero_fanout_warn: None,
@@ -5954,14 +5986,12 @@ impl TopicState {
                 return false;
             };
             self.prune_peer(peer);
-            self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
+            self.arm_prune_backoff(peer, now);
             let _ = self.graft_peer_at(replacement, now);
             return true;
         }
         if self.prune_peer(peer) {
-            self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
+            self.arm_prune_backoff(peer, now);
             true
         } else {
             false
@@ -6677,7 +6707,9 @@ impl TopicState {
                 || state.recovery_probe_in_flight
         });
         self.prune_backoff
-            .retain(|peer, until| is_member(peer) && *until > now);
+            .retain(|peer, backoff| is_member(peer) && backoff.until > now);
+        self.parked_prunes
+            .retain(|_, parked| parked.forget_at > now);
     }
 
     fn clean_cache(&mut self) {
@@ -6931,7 +6963,7 @@ impl TopicState {
             && self
                 .prune_backoff
                 .get(&peer)
-                .is_none_or(|&until| until <= now)
+                .is_none_or(|backoff| backoff.until <= now)
     }
 
     fn record_inbound_peer_activity_at(&mut self, peer: PeerId, now: Instant) -> bool {
@@ -7374,8 +7406,8 @@ impl TopicState {
     /// the peer leaves both sets entirely: a peer with no live connection is
     /// not a mesh member, and the periodic `set_topic_peers` /
     /// connected-set refresh re-adds it the moment the transport reports it
-    /// connected again. Returns which sets the peer actually left, for the
-    /// eviction diagnostic.
+    /// connected again. An unserved PRUNE backoff is parked for that return.
+    /// Returns which sets the peer actually left, for the eviction diagnostic.
     fn evict_not_connected_peer(&mut self, peer: PeerId) -> NotConnectedEviction {
         let eager = self.eager_peers.remove(&peer);
         let lazy = self.lazy_peers.remove(&peer);
@@ -7385,7 +7417,7 @@ impl TopicState {
         // outlive the connection (the disconnect transition).
         self.drop_eager_reply_records_for_peer(peer);
         let cooling = self.peer_cooling.remove(&peer).is_some();
-        self.prune_backoff.remove(&peer);
+        self.park_prune_backoff(peer, Instant::now());
         NotConnectedEviction {
             eager,
             lazy,
@@ -7393,7 +7425,75 @@ impl TopicState {
         }
     }
 
-    fn clear_disconnected_peer_cooling(&mut self, connected_set: &HashSet<PeerId>) -> Vec<PeerId> {
+    /// Hold `peer` out of the eager set for `DUPLICATE_PRUNE_BACKOFF`.
+    fn arm_prune_backoff(&mut self, peer: PeerId, now: Instant) {
+        self.prune_backoff.insert(
+            peer,
+            PruneBackoff {
+                until: now + DUPLICATE_PRUNE_BACKOFF,
+                forget_at: now + PRUNE_MEMORY_TTL,
+            },
+        );
+    }
+
+    /// `peer` disconnected: stop its PRUNE backoff clock and remember what is
+    /// left. Time parked does not count, or any outage longer than the backoff
+    /// would erase the hold. An empty transport snapshot fails open and parks
+    /// nothing, so there the clock keeps running.
+    fn park_prune_backoff(&mut self, peer: PeerId, now: Instant) {
+        let Some(backoff) = self.prune_backoff.remove(&peer) else {
+            return;
+        };
+        let remaining = backoff.until.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return;
+        }
+        if self.parked_prunes.len() >= MAX_PARKED_PRUNES_PER_TOPIC {
+            // Smallest `forget_at` first, so expired entries go before live ones.
+            let oldest = self
+                .parked_prunes
+                .iter()
+                .min_by_key(|(_, parked)| parked.forget_at)
+                .map(|(&oldest, _)| oldest);
+            if let Some(oldest) = oldest {
+                self.parked_prunes.remove(&oldest);
+            }
+        }
+        self.parked_prunes.insert(
+            peer,
+            ParkedPrune {
+                remaining,
+                forget_at: backoff.forget_at,
+            },
+        );
+    }
+
+    /// `peer` rejoined the topic: resume the backoff it had not yet served.
+    fn resume_prune_backoff(&mut self, peer: PeerId, now: Instant) {
+        let Some(parked) = self.parked_prunes.remove(&peer) else {
+            return;
+        };
+        if parked.forget_at <= now {
+            return;
+        }
+        self.prune_backoff.insert(
+            peer,
+            PruneBackoff {
+                until: (now + parked.remaining).min(parked.forget_at),
+                forget_at: parked.forget_at,
+            },
+        );
+    }
+
+    /// Drop send-timeout cooling for peers outside `connected_set` (a new
+    /// connection is a new path) and park their PRUNE backoff (an eager hold
+    /// set by the peer's PRUNE or by our own duplicate demotion, which a new
+    /// connection does not lift).
+    fn clear_disconnected_peer_cooling(
+        &mut self,
+        connected_set: &HashSet<PeerId>,
+        now: Instant,
+    ) -> Vec<PeerId> {
         let removed: Vec<PeerId> = self
             .peer_cooling
             .keys()
@@ -7403,8 +7503,15 @@ impl TopicState {
         for peer in &removed {
             self.peer_cooling.remove(peer);
         }
-        self.prune_backoff
-            .retain(|peer, _| connected_set.contains(peer));
+        let disconnected: Vec<PeerId> = self
+            .prune_backoff
+            .keys()
+            .filter(|peer| !connected_set.contains(peer))
+            .copied()
+            .collect();
+        for peer in disconnected {
+            self.park_prune_backoff(peer, now);
+        }
         removed
     }
 
@@ -7433,8 +7540,7 @@ impl TopicState {
             return false;
         }
         if self.prune_peer(peer) {
-            self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
+            self.arm_prune_backoff(peer, now);
             true
         } else {
             false
@@ -7536,11 +7642,12 @@ impl TopicState {
         (pruned, grafted)
     }
 
-    fn add_new_peer_lazy(&mut self, peer: PeerId) -> bool {
+    fn add_new_peer_lazy(&mut self, peer: PeerId, now: Instant) -> bool {
         if self.eager_peers.contains(&peer) || self.lazy_peers.contains(&peer) {
             return false;
         }
         self.lazy_peers.insert(peer);
+        self.resume_prune_backoff(peer, now);
         true
     }
 
@@ -7555,7 +7662,7 @@ impl TopicState {
     }
 
     fn maintain_degree_at(&mut self, now: Instant) -> (usize, usize) {
-        self.prune_backoff.retain(|_, until| *until > now);
+        self.prune_backoff.retain(|_, backoff| backoff.until > now);
         let (mut pruned, mut grafted) = self.apply_preferred_eager_at(now);
 
         if self.eager_peers.len() > self.max_eager_degree {
@@ -13296,7 +13403,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Unknown senders enter LAZY first. Score-aware maintenance decides
         // whether they are needed in the bounded EAGER mesh.
         let now = Instant::now();
-        if state.add_new_peer_lazy(from) {
+        if state.add_new_peer_lazy(from, now) {
             debug!(peer_id = %from, topic = ?topic, "Added sender to lazy_peers");
             let (pruned, grafted) = state.maintain_degree_at(now);
             if pruned > 0 {
@@ -13875,8 +13982,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
             // GRAFT only when bounded score-aware maintenance chooses the
             // requester; an IWANT burst must not bypass mesh degree caps.
-            state.add_new_peer_lazy(from);
-            let (pruned, grafted) = state.maintain_degree_at(Instant::now());
+            let now = Instant::now();
+            state.add_new_peer_lazy(from, now);
+            let (pruned, grafted) = state.maintain_degree_at(now);
             if pruned > 0 {
                 self.stage_stats.record_prunes(pruned);
             }
@@ -18407,7 +18515,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         for peer in peers {
             // New peers enter LAZY first; score-aware maintenance chooses the
             // bounded EAGER subset instead of bulk-promoting the full view.
-            state.add_new_peer_lazy(peer);
+            state.add_new_peer_lazy(peer, now);
             if !known.contains(&peer) {
                 state.queue_late_local_offer(peer, now);
             }
@@ -18501,6 +18609,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .entry(topic)
             .or_insert_with(|| self.new_topic_state());
 
+        let now = Instant::now();
         let connected_set: HashSet<PeerId> = connected.iter().copied().collect();
         let previously_connected: HashSet<_> = state
             .eager_peers
@@ -18531,7 +18640,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         state
             .eager_reply_claims
             .retain(|(peer, _), _| connected_set.contains(peer));
-        let removed_cooling = state.clear_disconnected_peer_cooling(&connected_set);
+        let removed_cooling = state.clear_disconnected_peer_cooling(&connected_set, now);
         for peer in removed_cooling {
             self.stage_stats.clear_peer_suppression(topic, peer);
         }
@@ -18539,9 +18648,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Add new connected peers conservatively as LAZY, then let score-aware
         // degree maintenance decide which peers are worth promoting. This
         // avoids undoing send-side demotion/cooling on every membership refresh.
-        let now = Instant::now();
         for peer in connected_set.iter().copied() {
-            state.add_new_peer_lazy(peer);
+            state.add_new_peer_lazy(peer, now);
             if !previously_connected.contains(&peer) {
                 state.queue_late_local_offer(peer, now);
             }
@@ -39427,8 +39535,8 @@ mod wave1_136_tests {
         state.peer_cooling.clear();
         state.eager_peers.clear();
         state.lazy_peers.extend([p1, p2]);
-        state.prune_backoff.insert(p1, t3 + DUPLICATE_PRUNE_BACKOFF);
-        state.prune_backoff.insert(p2, t3 + DUPLICATE_PRUNE_BACKOFF);
+        state.arm_prune_backoff(p1, t3);
+        state.arm_prune_backoff(p2, t3);
         let (_, rescued) = state.maintain_degree_at(t3 + Duration::from_secs(1));
         assert_eq!(rescued, 1);
         assert_eq!(state.eager_peers.len(), 1);
@@ -41616,9 +41724,7 @@ mod wave1_136_tests {
             let mut guard = host.topics.write_topic(&topic).await;
             let state = guard.get_mut(&topic).expect("topic");
             state.lazy_peers.insert(member.peer_id);
-            state
-                .prune_backoff
-                .insert(member.peer_id, Instant::now() + Duration::from_secs(10));
+            state.arm_prune_backoff(member.peer_id, Instant::now());
         }
 
         // 1. Authenticated Wave-2 NON-MEMBER sending GRAFT(topic, Some(secret_id))

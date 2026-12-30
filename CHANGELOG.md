@@ -17,6 +17,7 @@ Not for release until a testnet run shows mixed versions (0.7.10 and this build)
 
 ### Fixed
 
+- **PRUNE survives a reconnect** (XX-316 P1 #8). Disconnect cleanup deleted a peer's PRUNE backoff with its topic membership, so a peer that had refused eager traffic got it again as soon as it reconnected. The unserved part of the 10 s backoff, whether set by the peer's PRUNE or by our own duplicate demotion, is now kept per topic and peer and resumed on reconnect. It is forgotten 300 s after the PRUNE, however often the peer reconnects, and capped at 256 disconnected peers per topic. Send-timeout cooling is still cleared on disconnect. No wire or public API change.
 - **Per-topic memory** (XX-312): none of the eight per-topic LRU tables preallocates its full capacity any more. A one-message topic now holds about 3 KB of heap instead of about 630 KB, or about 5 KB instead of about 2 MB once it has used every table. Caps and eviction are unchanged. Raises the `lru` floor to 0.18.3, the first version with `LruCache::sparse`.
 
 ## [0.7.10] - 2026-12-04

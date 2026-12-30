@@ -930,6 +930,8 @@ async fn wave2_before_after_efficiency_gate_against_wave1_0597_baseline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wave2_mixed_fleet_interop_with_legacy_0597_peers_delivers_100_percent() {
     const NODE_COUNT: usize = 6; // 3 Wave 2 + 3 legacy 0.5.97
+    /// Two 300 ms legacy Normal/Bulk IHAVE flush cycles, plus margin.
+    const LEGACY_TWO_FLUSH_CYCLES: Duration = Duration::from_millis(700);
     let bus = MeshBus::new();
     let topic = TopicId::new([0x88; 32]);
 
@@ -1074,26 +1076,34 @@ async fn wave2_mixed_fleet_interop_with_legacy_0597_peers_delivers_100_percent()
         );
     }
 
-    // Let any in-flight 100 ms legacy IHAVE/IWANT frames from the warmup or v2
-    // phase finish draining before snapshotting `legacy_iwants_before` so slow
-    // CI runners (Windows) cannot attribute a late v2 pull to the PublishV3 phase.
-    tokio::time::sleep(Duration::from_millis(250)).await;
-
     // Also test defense-in-depth per-peer v3 egress gating (Opus Major #1):
     // even if a Wave-2 node switches to `PublishV3` in a mixed fleet, all 3
     // Wave-2 nodes receive the v3 payload while ZERO v3 headers AND ZERO v3
     // IHAVEs leak on the wire to any legacy 0.5.97 peer (neither direct nor
     // via Wave-2 relay forwarding, stranded retry, or deferred replies!).
-    let legacy_iwants_before: u64 = nodes
-        .iter()
-        .filter(|(_, _, is_w2)| !*is_w2)
-        .map(|(n, _, _)| {
-            n.stage_stats()
-                .outbound_by_kind
-                .get("iwant")
-                .map_or(0, |m| m.msgs)
-        })
-        .sum();
+    let legacy_iwants = || -> u64 {
+        nodes
+            .iter()
+            .filter(|(_, _, is_w2)| !*is_w2)
+            .map(|(n, _, _)| {
+                n.stage_stats()
+                    .outbound_by_kind
+                    .get("iwant")
+                    .map_or(0, |m| m.msgs)
+            })
+            .sum()
+    };
+    // Let legitimate v2 pulls from the warmup and v2 phases drain first, so a
+    // late one is not attributed to the PublishV3 phase. Legacy Normal IHAVEs
+    // flush every 300 ms, so wait for two whole cycles without a new pull.
+    let mut legacy_iwants_before = legacy_iwants();
+    for _ in 0..8 {
+        tokio::time::sleep(LEGACY_TWO_FLUSH_CYCLES).await;
+        let now = legacy_iwants();
+        if std::mem::replace(&mut legacy_iwants_before, now) == now {
+            break;
+        }
+    }
     let v3_payload = Bytes::from(vec![0xee; 1500]);
     nodes[0]
         .0
@@ -1119,8 +1129,8 @@ async fn wave2_mixed_fleet_interop_with_legacy_0597_peers_delivers_100_percent()
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    // Wait past >=2 legacy 100 ms flush cycles to catch any late v3 IHAVE/retry leak.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Wait past >=2 legacy flush cycles to catch any late v3 IHAVE/retry leak.
+    tokio::time::sleep(LEGACY_TWO_FLUSH_CYCLES).await;
     for (idx, rx) in rxs.iter_mut().enumerate() {
         while let Ok((_, data)) = rx.try_recv() {
             if data == v3_payload {
@@ -1141,16 +1151,7 @@ async fn wave2_mixed_fleet_interop_with_legacy_0597_peers_delivers_100_percent()
             );
         }
     }
-    let legacy_iwants_after: u64 = nodes
-        .iter()
-        .filter(|(_, _, is_w2)| !*is_w2)
-        .map(|(n, _, _)| {
-            n.stage_stats()
-                .outbound_by_kind
-                .get("iwant")
-                .map_or(0, |m| m.msgs)
-        })
-        .sum();
+    let legacy_iwants_after = legacy_iwants();
     assert_eq!(
         legacy_iwants_after, legacy_iwants_before,
         "legacy 0.5.97 nodes must not emit wasted IWANT pulls for filtered v3 IDs"

@@ -96,6 +96,24 @@ async fn pending_ids(
     state.pending_ihave.iter().copied().collect()
 }
 
+/// Whether an IHAVE frame is unsigned, and the ids it advertises.
+fn ihave_ids(wire: &Bytes) -> (bool, Vec<MessageIdType>) {
+    if control_batch::is_control_batch(wire) {
+        let batch = control_batch::decode_control_batch(wire).expect("control batch");
+        let [control_batch::HopControlOp::IHave { msg_ids, .. }] = batch.ops.as_slice() else {
+            panic!("expected one IHAVE op, got {:?}", batch.ops);
+        };
+        return (true, msg_ids.clone());
+    }
+    let message = match super::key_cache::decode(wire).expect("signed v3 frame") {
+        super::key_cache::Decoded::Full(message, _)
+        | super::key_cache::Decoded::Ref(message, _) => message,
+    };
+    assert_eq!(message.header.kind, MessageKind::IHave);
+    let payload = message.payload.expect("IHAVE payload");
+    (false, postcard::from_bytes(&payload).expect("IHAVE ids"))
+}
+
 /// Flusher tick used to drive [`HandshakePair`].
 const CONTROL_TICK: Duration = Duration::from_millis(250);
 
@@ -221,10 +239,48 @@ impl HandshakePair {
             match super::key_cache::decode_control(&payload).expect("control") {
                 Control::Hello { .. } => counts.0 += 1,
                 Control::Capabilities { .. } => counts.1 += 1,
+                Control::Ack { .. } => {}
                 other => panic!("unexpected control {other:?}"),
             }
         }
         counts
+    }
+
+    /// Drop `node`'s key-cache state while the connection stays up, as a
+    /// flusher pass does when the transport briefly reports no session.
+    fn lose_session_state(&self, node: usize) {
+        let mut cache = self.pubsubs[node].key_cache.lock().expect("key_cache");
+        cache.forget_stale(self.session(node));
+    }
+
+    /// Cache `id` on node 0 as a local publish whose announce to node 1 is
+    /// still owed.
+    async fn owe_retained_announce(&self, topic: TopicId, id: MessageIdType) {
+        let peer = self.session(0).peer;
+        let mut topics = self.pubsubs[0].topics.write_topic(&topic).await;
+        let state = topics
+            .entry(topic)
+            .or_insert_with(|| self.pubsubs[0].new_topic_state());
+        state.eager_peers.insert(peer);
+        let mut header = MessageHeader::new(topic, MessageKind::Eager, 10);
+        header.msg_id = id;
+        state.cache_message(id, Bytes::from_static(b"local"), header, true);
+        state.queue_retained_announce(id, &[peer], self.start);
+    }
+
+    /// Flush node 0's IHAVEs; returns each frame's (is unsigned, ids).
+    async fn flush_adverts(
+        &mut self,
+        rotation: &mut LateOfferRotation,
+    ) -> Vec<(bool, Vec<MessageIdType>)> {
+        let before = self.transports[0].sent_frames().len();
+        flush(&self.pubsubs[0], rotation).await;
+        let frames = self.transports[0].sent_frames();
+        self.links[0].resize(frames.len(), (self.elapsed, false));
+        frames[before..]
+            .iter()
+            .map(|(_, _, wire)| ihave_ids(wire))
+            .collect()
     }
 
     fn supports_v3(&self, node: usize) -> bool {
@@ -299,6 +355,223 @@ async fn wave2_pair_recovers_after_receiver_drops_hello_as_stale_session() {
     pair.connect(1);
     pair.run_until(Duration::from_secs(2)).await;
     assert!(pair.supports_wave2(0) && pair.supports_wave2(1));
+}
+
+/// One side loses its key-cache state while the connection stays up. The
+/// confirmed side must answer the new `Hello`, use signed adverts until the
+/// peer confirms again, and replay the advert the peer rejected meanwhile.
+#[tokio::test]
+async fn one_sided_session_loss_reconfirms_and_replays_rejected_adverts() {
+    let topic = TopicId::new([0x5e; 32]);
+    let mut pair = HandshakePair::new([Duration::ZERO; 2]);
+    pair.connect(0);
+    pair.connect(1);
+    pair.run_until(Duration::from_secs(1)).await;
+    assert!(pair.supports_wave2(0) && pair.supports_wave2(1));
+
+    // More episodes than the per-episode retry cap: recovery must not run out.
+    for episode in 0..6u8 {
+        let (lost, during) = ([0x10 + episode; 32], [0x20 + episode; 32]);
+        // The control token bucket allows a burst of 8; let it refill.
+        pair.run_until(pair.elapsed + Duration::from_secs(1)).await;
+        let caps_before = pair.sent_controls(0).1;
+        let mut rotation = LateOfferRotation::default();
+        pair.lose_session_state(1);
+
+        // Node 0 cannot know yet, so this advert goes unsigned and is
+        // rejected although node 0 records it as delivered.
+        pair.owe_retained_announce(topic, lost).await;
+        assert_eq!(
+            pair.flush_adverts(&mut rotation).await,
+            [(true, vec![lost])]
+        );
+        let rejected = pair.deliver_from(0).await;
+        assert!(matches!(rejected.as_slice(), [Err(_)]), "{rejected:?}");
+
+        // Node 1's new Hello reaches node 0: adverts are signed again, and
+        // node 1 accepts them before the handshake completes.
+        pair.flush_control(1).await;
+        for result in pair.deliver_from(1).await {
+            result.expect("Hello accepted");
+        }
+        assert!(!pair.supports_wave2(0), "episode {episode}: not suspended");
+        pair.owe_retained_announce(topic, during).await;
+        assert_eq!(
+            pair.flush_adverts(&mut rotation).await,
+            [(false, vec![during])],
+            "episode {episode}: a resyncing peer needs the signed form"
+        );
+        let accepted = pair.deliver_from(0).await;
+        assert!(matches!(accepted.as_slice(), [Ok(())]), "{accepted:?}");
+
+        // No clock advance: the echo alone rebuilds both sides.
+        pair.run_until(pair.elapsed).await;
+        assert!(
+            pair.supports_wave2(0) && pair.supports_wave2(1),
+            "episode {episode}: session did not reconfirm"
+        );
+        assert_eq!(pair.sent_controls(0).1 - caps_before, 1, "one echo");
+
+        let replayed = pair.flush_adverts(&mut rotation).await;
+        assert!(
+            matches!(replayed.as_slice(), [(true, ids)] if ids.contains(&lost)),
+            "episode {episode}: rejected advert not replayed: {replayed:?}"
+        );
+        let accepted = pair.deliver_from(0).await;
+        assert!(matches!(accepted.as_slice(), [Ok(())]), "{accepted:?}");
+    }
+}
+
+#[tokio::test]
+async fn one_sided_session_loss_recovers_when_the_echo_is_lost() {
+    let mut pair = HandshakePair::new([Duration::ZERO; 2]);
+    pair.connect(0);
+    pair.connect(1);
+    pair.run_until(Duration::from_secs(1)).await;
+
+    pair.lose_session_state(1);
+    pair.connect(1);
+    pair.flush_control(1).await;
+    for result in pair.deliver_from(1).await {
+        result.expect("Hello accepted");
+    }
+    pair.flush_control(0).await;
+    let echo = pair.links[0].last_mut().expect("echo sent");
+    assert!(!echo.1, "the echo must still be in flight");
+    echo.1 = true;
+
+    pair.run_until(Duration::from_secs(5)).await;
+    assert!(pair.supports_wave2(0) && pair.supports_wave2(1));
+}
+
+/// A peer that lost its state also forgot that we know its key. It must be
+/// acknowledged again, or its signed frames stay in 5.4 KiB full-key form.
+#[test]
+fn repeated_hello_after_state_loss_reacknowledges_the_peer_key() {
+    let key = test_signing_key();
+    let now = HandshakePair::new([Duration::ZERO; 2]).start;
+    let peer = session(key.peer_id(), 1);
+    let mut cache = KeyCache::default();
+    cache.observe_session(peer, now);
+    cache.received_hello(peer);
+    cache
+        .received_capabilities(peer, LOCAL_WAVE2_CAPS, Some(LOCAL_WAVE2_CAPS))
+        .expect("confirmed");
+    let acks_after_frame = |cache: &mut KeyCache| {
+        cache.note_verified_key(key.peer_id(), key.public_key().to_vec(), Some(peer));
+        let mut acks = 0;
+        while let Some(control) = cache.next_control(peer, now) {
+            cache.control_result(peer, &control, true);
+            acks += usize::from(matches!(control, Control::Ack { .. }));
+        }
+        acks
+    };
+    assert_eq!(acks_after_frame(&mut cache), 1);
+    assert_eq!(acks_after_frame(&mut cache), 0, "acknowledged once");
+    cache.received_hello(peer);
+    assert_eq!(acks_after_frame(&mut cache), 1, "acknowledged again");
+}
+
+/// A withheld or stranded advert must be retired when its legacy target turns
+/// out to hold every id already, or it is re-sent signed after the batch.
+#[tokio::test]
+async fn excluded_legacy_peer_retires_withheld_and_stranded_entries() {
+    let key = test_signing_key();
+    let transport = RecordingTransport::new(key.peer_id());
+    let (holder, other) = (test_peer_id(201), test_peer_id(202));
+    transport.set_connected_peer_ids(vec![holder, other]);
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&transport), key, false);
+    let start = HandshakePair::new([Duration::ZERO; 2]).start;
+    for peer in [holder, other] {
+        setup_legacy_sg76_session(&pubsub, &transport, peer, 1, start);
+    }
+    let topic = TopicId::new([0x7a; 32]);
+    let id = [0x7b; 32];
+    {
+        let mut topics = pubsub.topics.write_topic(&topic).await;
+        let state = topics
+            .entry(topic)
+            .or_insert_with(|| pubsub.new_topic_state());
+        state.queue_retained_announce(id, &[holder, other], start);
+        state.queue_stranded_ihave(id, &[holder, other]);
+        state.exclude_peer_from_ihave(id, holder, start);
+        state.push_pending_ihave(id);
+    }
+    let mut rotation = LateOfferRotation::default();
+    for _ in 0..3 {
+        flush(&pubsub, &mut rotation).await;
+    }
+
+    let recipients: Vec<PeerId> = transport.sent_frames().iter().map(|f| f.0).collect();
+    assert_eq!(recipients, [other], "only the peer without the id is told");
+    let topics = pubsub.topics.read_topic(&topic).await;
+    let state = topics.get(&topic).expect("topic");
+    assert!(state.pending_ihave.is_empty());
+    assert!(state.lazy_withheld.is_empty(), "withheld entry leaked");
+    let stranded = &state.stranded_ihave[0];
+    assert!(
+        stranded.advertised.contains(&holder) && stranded.advertised.contains(&other),
+        "both stranded targets must be retired"
+    );
+}
+
+/// The unsigned path records its whole batch as advertised, so no producer may
+/// hand it more ids than one control op carries. Overfill each producer.
+#[tokio::test]
+async fn unsigned_batches_never_exceed_one_control_op() {
+    let cap = control_batch::MAX_IDS_PER_CONTROL_OP;
+    let mut pair = HandshakePair::new([Duration::ZERO; 2]);
+    pair.connect(0);
+    pair.connect(1);
+    pair.run_until(Duration::from_secs(1)).await;
+    let peer = pair.session(0).peer;
+    let id = |index: usize| {
+        let mut id = [0x3c; 32];
+        id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        id
+    };
+
+    // Retained announces: the entry list evicts its oldest id at the cap.
+    let retained_topic = TopicId::new([0x31; 32]);
+    // Late local offers: the 1,025th id moves to a second page.
+    let late_topic = TopicId::new([0x32; 32]);
+    for (topic, retained) in [(retained_topic, true), (late_topic, false)] {
+        let mut topics = pair.pubsubs[0].topics.write_topic(&topic).await;
+        let state = topics
+            .entry(topic)
+            .or_insert_with(|| pair.pubsubs[0].new_topic_state());
+        state.eager_peers.insert(peer);
+        for index in 0..=cap {
+            if retained {
+                state.queue_retained_announce(id(index), &[peer], pair.start);
+            } else {
+                let mut header = MessageHeader::new(topic, MessageKind::Eager, 10);
+                header.msg_id = id(index);
+                state.cache_message(id(index), Bytes::from_static(b"late"), header, true);
+            }
+        }
+        if !retained {
+            state.queue_late_local_offer(peer, pair.start + Duration::from_secs(60));
+        }
+        // Deferred IWANTs: one id over the shared cap is refused.
+        let ids: Vec<MessageIdType> = (0..=cap).map(id).collect();
+        assert!(!state.retain_deferred_iwant(peer, &ids, pair.start));
+    }
+
+    let mut rotation = LateOfferRotation::default();
+    let mut frames = pair.flush_adverts(&mut rotation).await;
+    frames.extend(pair.flush_adverts(&mut rotation).await);
+    let mut sizes: Vec<usize> = frames.iter().map(|(_, ids)| ids.len()).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [1, cap, cap]);
+    assert!(frames.iter().all(|(unsigned, _)| *unsigned));
+    for result in pair.deliver_from(0).await {
+        result.expect("receiver accepts a full batch");
+    }
+    let late: HashSet<MessageIdType> = (0..=cap).map(id).collect();
+    let advertised: HashSet<MessageIdType> = frames.into_iter().flat_map(|(_, ids)| ids).collect();
+    assert_eq!(advertised, late, "no id may be dropped by truncation");
 }
 
 #[test]
@@ -414,9 +687,10 @@ fn key_cache_handshake_recovers_from_dropped_hello_and_dropped_caps_ack() {
                 Control::Capabilities {
                     flags,
                     acked_peer_flags,
-                } => b2
-                    .received_capabilities(sb, flags, acked_peer_flags)
-                    .expect("b2 recv retry"),
+                } => {
+                    b2.received_capabilities(sb, flags, acked_peer_flags)
+                        .expect("b2 recv retry");
+                }
                 _ => {}
             }
         }
@@ -427,9 +701,10 @@ fn key_cache_handshake_recovers_from_dropped_hello_and_dropped_caps_ack() {
                 Control::Capabilities {
                     flags,
                     acked_peer_flags,
-                } => a2
-                    .received_capabilities(sa, flags, acked_peer_flags)
-                    .expect("a2 recv retry"),
+                } => {
+                    a2.received_capabilities(sa, flags, acked_peer_flags)
+                        .expect("a2 recv retry");
+                }
                 _ => {}
             }
         }

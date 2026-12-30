@@ -139,6 +139,9 @@ const PEER_SCORE_V2_RETENTION: Duration = Duration::from_secs(3600);
 
 /// Maximum IHAVE batch size (per SPEC.md)
 const MAX_IHAVE_BATCH_SIZE: usize = 1024;
+// Every `IhaveFlushWork` producer caps its batch at `MAX_IHAVE_BATCH_SIZE`, and
+// the whole batch is recorded as advertised, so one unsigned op must hold it.
+const _: () = assert!(MAX_IHAVE_BATCH_SIZE <= control_batch::MAX_IDS_PER_CONTROL_OP);
 
 /// Cap on a topic's pending-IHAVE queue, mirroring the cap the #59
 /// withheld-entry list already applies (`MAX_IHAVE_BATCH_SIZE` = one full
@@ -8847,6 +8850,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
             }
         })?;
+        let mut replay_adverts = false;
         let (replay, wake_control_flusher) = {
             let mut cache = self
                 .key_cache
@@ -8862,12 +8866,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     flags,
                     acked_peer_flags,
                 } => {
-                    if let Err(error) =
-                        cache.received_capabilities(session, flags, acked_peer_flags)
-                    {
-                        cache.malformed_control();
-                        return Err(error);
-                    }
+                    replay_adverts = cache
+                        .received_capabilities(session, flags, acked_peer_flags)
+                        .inspect_err(|_| cache.malformed_control())?;
                     (Vec::new(), true)
                 }
                 key_cache::Control::Ack { key_ids } => {
@@ -8896,6 +8897,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if wake_control_flusher {
             self.key_cache_control_notify.notify_one();
         }
+        if replay_adverts {
+            self.replay_local_adverts(from).await;
+        }
         for frame in replay {
             let success = Box::pin(self.dispatch_message(from, Some(session), frame))
                 .await
@@ -8905,6 +8909,25 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
         }
         Ok(())
+    }
+
+    /// Offer `peer` every cached local publish again. It lost its session state
+    /// and may have rejected unsigned adverts that we recorded as delivered,
+    /// and this node may be the only source of those messages. Registered
+    /// topics always use signed adverts, which the peer accepts in any state.
+    async fn replay_local_adverts(&self, peer: PeerId) {
+        let now = Instant::now();
+        let mut shards = self.topics.write_all().await;
+        for (topic, state) in shards.iter_mut().flat_map(|shard| shard.iter_mut()) {
+            if self.transport.migration.registered(*topic)
+                || !(state.eager_peers.contains(&peer) || state.lazy_peers.contains(&peer))
+            {
+                continue;
+            }
+            // Restart any offer in progress: its cursor may be past lost ids.
+            state.late_local_offers.remove(&peer);
+            state.queue_late_local_offer(peer, now);
+        }
     }
 
     /// Receive a frame with its authenticated connection provenance. The caller
@@ -16062,6 +16085,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     .all(|id| state.is_peer_excluded_from_ihave(id, *peer, now))
                                 {
                                     state.record_ihave_handoff(&batch, *peer);
+                                    state.record_lazy_withheld_advertised(&batch, &[*peer]);
+                                    state.record_stranded_ihave_advertised(&batch, *peer);
                                     state.legacy_ihave_owed.remove(peer);
                                     false
                                 } else {

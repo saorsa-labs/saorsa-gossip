@@ -29,6 +29,10 @@ No wire-format change: no new message kind, control op, capability bit or field.
 - **Retained-announce and late-local-offer IHAVEs no longer bypass the unsigned control path.** `retained_announce_work()` and `late_local_offer_keys()` work now goes out as unsigned `HopControlOp::IHave` control batches to peers that negotiated `CAP_UNSIGNED_CONTROL_V1`. A one-ID IHAVE drops from about 4-5 KB signed to under 128 B. Legacy peers and registered ADR-013 topics still get signed `IHAVE`s, and the v3/legacy ID partition is unchanged.
 - Signed `IHAVE` and `AntiEntropy` on a refused topic no longer verify signatures or allocate a phantom `TopicState` before the topic filter runs.
 
+### Fixed
+
+- **Per-topic memory** (XX-312): the message cache and the two payload-replay tables no longer preallocate their full capacity for every topic. A one-message topic now holds about 3 KB of heap instead of about 630 KB. Caps and eviction are unchanged. Raises the `lru` floor to 0.18.3, the first version with `LruCache::sparse`.
+
 ## [0.7.10] - 2026-12-04
 
 ### Changed

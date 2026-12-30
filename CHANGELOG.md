@@ -17,7 +17,7 @@ Not for release until a testnet run shows mixed versions (0.7.10 and this build)
 
 ### Fixed
 
-- **Per-topic memory** (XX-312): the message cache and the two payload-replay tables no longer preallocate their full capacity for every topic. A one-message topic now holds about 3 KB of heap instead of about 630 KB. Caps and eviction are unchanged. Raises the `lru` floor to 0.18.3, the first version with `LruCache::sparse`.
+- **Per-topic memory** (XX-312): none of the eight per-topic LRU tables preallocates its full capacity any more. A one-message topic now holds about 3 KB of heap instead of about 630 KB, or about 5 KB instead of about 2 MB once it has used every table. Caps and eviction are unchanged. Raises the `lru` floor to 0.18.3, the first version with `LruCache::sparse`.
 
 ## [0.7.10] - 2026-12-04
 

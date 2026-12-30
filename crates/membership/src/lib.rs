@@ -518,6 +518,13 @@ impl SwimPeerEntry {
         }
         true
     }
+
+    /// Whether this peer's direct path has an unanswered probe past the ACK
+    /// timeout. Sending it a `PingReq` would both likely fail and disturb its
+    /// loss-detection quiet period.
+    fn direct_path_failing(&self, now: time::Instant) -> bool {
+        self.unanswered.is_some_and(|probes| !probes.in_flight(now))
+    }
 }
 
 /// Direct probes that a peer has not answered.
@@ -843,7 +850,12 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
         Ok(())
     }
 
-    /// Select up to K random alive peers to probe `target` for this node.
+    /// Select up to K random alive peers whose direct paths are not failing to
+    /// probe `target` for this node.
+    ///
+    /// Peers with an unanswered direct probe past the ACK timeout are skipped:
+    /// sending them a `PingReq` would both likely fail and restart the PTO
+    /// timer on their quiet path.
     async fn pick_indirect_probers(
         states: &RwLock<HashMap<PeerId, SwimPeerEntry>>,
         self_peer_id: PeerId,
@@ -851,12 +863,16 @@ impl<T: GossipTransport + 'static> SwimDetector<T> {
     ) -> Vec<PeerId> {
         use rand::seq::SliceRandom;
 
+        let now = time::Instant::now();
         let alive_peers: Vec<PeerId> = states
             .read()
             .await
             .iter()
             .filter(|(peer, entry)| {
-                entry.state == PeerState::Alive && **peer != target && **peer != self_peer_id
+                entry.state == PeerState::Alive
+                    && **peer != target
+                    && **peer != self_peer_id
+                    && !entry.direct_path_failing(now)
             })
             .map(|(peer, _)| *peer)
             .collect();

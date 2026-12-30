@@ -16,6 +16,12 @@ const LOCAL: PeerId = PeerId::new([0; 32]);
 const TARGET: PeerId = PeerId::new([1; 32]);
 /// A peer with a working path to both.
 const HELPER: PeerId = PeerId::new([2; 32]);
+/// A second peer whose direct path fails in multi-path tests.
+const TARGET_2: PeerId = PeerId::new([3; 32]);
+/// A third peer whose direct path fails in staggered multi-path tests.
+const TARGET_3: PeerId = PeerId::new([4; 32]);
+/// A second healthy helper in multi-path tests.
+const HELPER_2: PeerId = PeerId::new([5; 32]);
 const STEP_MS: u64 = 100;
 
 struct RecordingTransport {
@@ -109,11 +115,16 @@ struct Net {
     swim: SwimDetector<RecordingTransport>,
     now_ms: u64,
     direct_path_up: bool,
+    /// Additional peers (beyond `TARGET` when `!direct_path_up`) whose direct
+    /// path drops all outbound SWIM traffic from `LOCAL`.
+    dead_direct_paths: HashSet<PeerId>,
     target_up: bool,
-    /// Whether the helper answers a `PingReq` for a live target.
+    /// Whether healthy helpers answer a `PingReq` for a live target.
     helper_answers: bool,
     /// Requesters that got an `AckResponse` from this node.
     ack_responses: Vec<PeerId>,
+    /// Every SWIM message sent by this node: `(virtual_ms, destination, message)`.
+    sends: Vec<(u64, PeerId, SwimMessage)>,
     /// Virtual times of the pings to the target, and of the requests for it.
     pings: Vec<u64>,
     ping_reqs: Vec<u64>,
@@ -135,13 +146,57 @@ impl Net {
             swim,
             now_ms: 0,
             direct_path_up: true,
+            dead_direct_paths: HashSet::new(),
             target_up: true,
             helper_answers: true,
             ack_responses: Vec::new(),
+            sends: Vec::new(),
             pings: Vec::new(),
             ping_reqs: Vec::new(),
             not_alive: Vec::new(),
         }
+    }
+
+    fn is_direct_path_dead(&self, peer: PeerId) -> bool {
+        (peer == TARGET && !self.direct_path_up) || self.dead_direct_paths.contains(&peer)
+    }
+
+    /// Virtual times of every SWIM message (of any kind) sent directly to `peer`.
+    fn sends_to(&self, peer: PeerId) -> Vec<u64> {
+        self.sends
+            .iter()
+            .filter(|(_, dst, _)| *dst == peer)
+            .map(|(at, _, _)| *at)
+            .collect()
+    }
+
+    /// Virtual times of `Ping` messages sent directly to `peer`.
+    fn pings_to(&self, peer: PeerId) -> Vec<u64> {
+        self.sends
+            .iter()
+            .filter(|(_, dst, msg)| *dst == peer && matches!(msg, SwimMessage::Ping))
+            .map(|(at, _, _)| *at)
+            .collect()
+    }
+
+    /// Virtual times of `PingReq` messages sent directly to `peer`.
+    fn ping_reqs_to(&self, peer: PeerId) -> Vec<u64> {
+        self.sends
+            .iter()
+            .filter(|(_, dst, msg)| *dst == peer && matches!(msg, SwimMessage::PingReq { .. }))
+            .map(|(at, _, _)| *at)
+            .collect()
+    }
+
+    /// `(virtual_ms, helper_destination)` of every `PingReq` asking about `target`.
+    fn ping_reqs_for(&self, target: PeerId) -> Vec<(u64, PeerId)> {
+        self.sends
+            .iter()
+            .filter_map(|(at, dst, msg)| match msg {
+                SwimMessage::PingReq { target: t, .. } if *t == target => Some((*at, *dst)),
+                _ => None,
+            })
+            .collect()
     }
 
     async fn step(&mut self) {
@@ -151,28 +206,34 @@ impl Net {
 
         let sent = std::mem::take(&mut *self.transport.sent.write().await);
         for (peer, message) in sent {
-            match message {
-                MembershipProtocolMessage::Swim(SwimMessage::Ping) if peer == TARGET => {
-                    self.pings.push(self.now_ms);
-                    if self.direct_path_up && self.target_up {
-                        self.swim.handle_ack(TARGET).await.unwrap();
+            let MembershipProtocolMessage::Swim(swim_msg) = message else {
+                continue;
+            };
+            self.sends.push((self.now_ms, peer, swim_msg.clone()));
+            match swim_msg {
+                SwimMessage::Ping => {
+                    if peer == TARGET {
+                        self.pings.push(self.now_ms);
+                    }
+                    let peer_up = peer != TARGET || self.target_up;
+                    if !self.is_direct_path_dead(peer) && peer_up {
+                        self.swim.handle_ack(peer).await.unwrap();
                     }
                 }
-                MembershipProtocolMessage::Swim(SwimMessage::Ping) => {
-                    self.swim.handle_ack(peer).await.unwrap();
-                }
-                MembershipProtocolMessage::Swim(SwimMessage::PingReq { target, .. })
-                    if target == TARGET =>
-                {
-                    self.ping_reqs.push(self.now_ms);
-                    if self.target_up && self.helper_answers {
-                        self.swim.handle_ack_response(TARGET).await.unwrap();
+                SwimMessage::PingReq { target, .. } => {
+                    if target == TARGET {
+                        self.ping_reqs.push(self.now_ms);
+                    }
+                    // A PingReq only reaches a helper whose direct path from LOCAL is up.
+                    let target_up = target != TARGET || self.target_up;
+                    if !self.is_direct_path_dead(peer) && target_up && self.helper_answers {
+                        self.swim.handle_ack_response(target).await.unwrap();
                     }
                 }
-                MembershipProtocolMessage::Swim(SwimMessage::AckResponse { .. }) => {
+                SwimMessage::AckResponse { .. } => {
                     self.ack_responses.push(peer);
                 }
-                _ => {}
+                SwimMessage::Ack => {}
             }
         }
         let state = self.swim.get_state(&TARGET).await;
@@ -246,6 +307,12 @@ async fn dead_direct_path_is_left_quiet_for_loss_detection() {
     // Indirect probes fill the gaps. Only the direct probes can raise a
     // suspicion, and the helper's answer clears it.
     assert!(net.ping_reqs.len() >= 59, "{:?}", net.ping_reqs);
+    assert!(net.ping_reqs_to(TARGET).is_empty());
+    assert!(net
+        .ping_reqs_for(TARGET)
+        .iter()
+        .all(|(_, dst)| *dst == HELPER));
+    assert_eq!(net.sends_to(TARGET), net.pings);
     assert_eq!((suspected, dead), (5, 0));
 }
 
@@ -557,4 +624,194 @@ async fn recheck_recovers_a_returned_peer_without_a_late_ack() {
     assert!(result.pings_while_down >= 2);
     assert!(!result.seen_dead);
     assert!(result.not_alive_ms.iter().all(|ms| *ms <= STEP_MS));
+}
+
+/// With two dead direct paths and one healthy helper (NAT-rebind shape from
+/// ant-quic#436), neither dead-path peer is chosen as an indirect helper for
+/// the other. No SWIM message of any kind goes on a quiet path, so PTO
+/// failover completes on both paths.
+#[tokio::test(start_paused = true)]
+async fn multiple_dead_direct_paths_do_not_receive_ping_reqs() {
+    let mut net = Net::new(&[TARGET, TARGET_2, HELPER]).await;
+    net.dead_direct_paths.insert(TARGET);
+    net.dead_direct_paths.insert(TARGET_2);
+    let mut events = net.swim.subscribe_events();
+    net.run_until(60_000).await;
+
+    let mut dead = 0u32;
+    let mut suspected = [0u32; 2];
+    while let Ok(event) = events.try_recv() {
+        if let MembershipEvent::SwimStateChanged { peer, current, .. } = event {
+            if current == PeerState::Dead && (peer == TARGET || peer == TARGET_2) {
+                dead += 1;
+            }
+            if current == PeerState::Suspect {
+                if peer == TARGET {
+                    suspected[0] += 1;
+                } else if peer == TARGET_2 {
+                    suspected[1] += 1;
+                }
+            }
+        }
+    }
+
+    for (label, peer) in [("T1", TARGET), ("T2", TARGET_2)] {
+        let all_sends = net.sends_to(peer);
+        let pings = net.pings_to(peer);
+        let ping_reqs_to_peer = net.ping_reqs_to(peer);
+        let reqs_for_peer = net.ping_reqs_for(peer);
+        let failover = [300, 500, 1024].map(|pto| (pto, failover_after(&all_sends, pto, 60_000)));
+        println!(
+            "{label}: total SWIM sends={}, pings={}, ping_reqs_to_peer={}, failover={failover:?}",
+            all_sends.len(),
+            pings.len(),
+            ping_reqs_to_peer.len()
+        );
+        assert!(
+            ping_reqs_to_peer.is_empty(),
+            "{label} received PingReqs on its quiet path at {ping_reqs_to_peer:?}"
+        );
+        assert_eq!(all_sends, [1_000, 5_000, 13_000, 29_000, 45_000]);
+        assert_eq!(pings, [1_000, 5_000, 13_000, 29_000, 45_000]);
+        assert!(
+            reqs_for_peer.len() >= 59,
+            "{label}: expected >= 59 PingReqs via HELPER, got {}",
+            reqs_for_peer.len()
+        );
+        assert!(
+            reqs_for_peer.iter().all(|(_, dst)| *dst == HELPER),
+            "{label}: PingReq sent to non-helper destination: {:?}",
+            reqs_for_peer
+                .iter()
+                .filter(|(_, dst)| *dst != HELPER)
+                .collect::<Vec<_>>()
+        );
+        for (pto, after) in failover {
+            assert!(
+                after.is_some_and(|ms| ms < 12_000),
+                "{label} base PTO {pto} ms: failover after {after:?}"
+            );
+        }
+    }
+    assert_eq!((suspected, dead), ([5, 5], 0));
+}
+
+/// Once a previously failing peer answers a direct probe again, it becomes
+/// eligible as an indirect helper for other quiet peers.
+#[tokio::test(start_paused = true)]
+async fn recovered_peer_becomes_eligible_as_indirect_helper_again() {
+    let mut net = Net::new(&[TARGET, TARGET_2, HELPER]).await;
+    net.dead_direct_paths.insert(TARGET);
+    net.dead_direct_paths.insert(TARGET_2);
+    net.run_until(6_000).await;
+    assert!(net.ping_reqs_to(TARGET).is_empty());
+    assert!(net.ping_reqs_to(TARGET_2).is_empty());
+
+    // TARGET_2's direct path recovers; its next backed-off direct probe at 13 s
+    // is answered, restoring it as a helper for TARGET.
+    net.dead_direct_paths.remove(&TARGET_2);
+    net.run_until(20_000).await;
+
+    let reqs_to_t2_before: Vec<u64> = net
+        .ping_reqs_to(TARGET_2)
+        .into_iter()
+        .filter(|&at| at < 13_000)
+        .collect();
+    let reqs_to_t2_after: Vec<u64> = net
+        .ping_reqs_to(TARGET_2)
+        .into_iter()
+        .filter(|&at| at > 13_000)
+        .collect();
+    assert!(
+        reqs_to_t2_before.is_empty(),
+        "TARGET_2 should not be picked before recovering: {reqs_to_t2_before:?}"
+    );
+    assert!(
+        !reqs_to_t2_after.is_empty(),
+        "TARGET_2 should be picked as a helper once its direct path recovers"
+    );
+    assert!(net.ping_reqs_to(TARGET).is_empty());
+}
+
+/// In a larger mesh (5 peers, fanout 3) where dead-path peers are probed on
+/// staggered ticks and a quiet period can end before the peer is picked for its
+/// next direct probe, dead-path peers still receive no PingReqs after their
+/// first direct probe times out.
+#[tokio::test(start_paused = true)]
+async fn staggered_dead_paths_stay_quiet_across_quiet_period_boundary() {
+    let dead_peers = [TARGET, TARGET_2, TARGET_3];
+    let helpers = [HELPER, HELPER_2];
+    let mut net = Net::new(&[TARGET, TARGET_2, TARGET_3, HELPER, HELPER_2]).await;
+    for peer in dead_peers {
+        net.dead_direct_paths.insert(peer);
+    }
+    let mut events = net.swim.subscribe_events();
+    net.run_until(60_000).await;
+
+    while let Ok(event) = events.try_recv() {
+        if let MembershipEvent::SwimStateChanged { peer, current, .. } = event {
+            assert_ne!(
+                current,
+                PeerState::Dead,
+                "peer {peer} should stay alive via healthy helpers"
+            );
+        }
+    }
+
+    for peer in dead_peers {
+        let pings = net.pings_to(peer);
+        let first_ping = *pings
+            .first()
+            .expect("each dead-path peer should be probed directly at least once");
+        let late_ping_reqs: Vec<u64> = net
+            .ping_reqs_to(peer)
+            .into_iter()
+            .filter(|&at| at >= first_ping + SWIM_ACK_TIMEOUT_MS)
+            .collect();
+        assert!(
+            late_ping_reqs.is_empty(),
+            "peer {peer:?} got PingReqs after its first probe timed out at {first_ping} ms: {late_ping_reqs:?}"
+        );
+        // From the first direct probe onward, every send on this path must
+        // leave enough quiet time for three PTOs.
+        let sends_from_first_ping: Vec<u64> = net
+            .sends_to(peer)
+            .into_iter()
+            .filter(|&at| at >= first_ping)
+            .collect();
+        for pto in [300, 500, 1024] {
+            let after = failover_after(&sends_from_first_ping, pto, 60_000);
+            assert!(
+                after.is_some_and(|ms| ms < 12_000),
+                "peer {peer:?}, base PTO {pto} ms: failover after {after:?}, sends={sends_from_first_ping:?}"
+            );
+        }
+        // Every PingReq about this peer after all dead paths have timed out
+        // must go only to healthy helpers.
+        let reqs = net.ping_reqs_for(peer);
+        assert!(
+            reqs.iter().any(|(_, dst)| helpers.contains(dst)),
+            "healthy helpers should receive PingReqs for {peer:?}"
+        );
+    }
+}
+
+/// When every peer's direct path is dead (no healthy helper), timing out on one
+/// peer does not send a PingReq on the other peer's dead path.
+#[tokio::test(start_paused = true)]
+async fn all_direct_paths_dead_sends_no_ping_reqs_on_timeout() {
+    let mut net = Net::new(&[TARGET, TARGET_2]).await;
+    net.dead_direct_paths.insert(TARGET);
+    net.dead_direct_paths.insert(TARGET_2);
+    net.run_until(10_000).await;
+
+    for peer in [TARGET, TARGET_2] {
+        assert!(
+            net.ping_reqs_to(peer).is_empty(),
+            "peer {peer:?} received PingReqs at {:?}",
+            net.ping_reqs_to(peer)
+        );
+        assert_eq!(net.sends_to(peer), [1_000]);
+        assert_eq!(net.swim.get_state(&peer).await, Some(PeerState::Dead));
+    }
 }

@@ -4867,16 +4867,72 @@ struct PayloadReplayEntry {
 ///
 /// Armed with an RTT-aware primary delay (`clamp(1.5 * SRTT + flush, 80ms, 1s)`).
 /// If EAGER arrives first, the timer is cancelled with zero repair traffic. On
-/// expiry, we emit `GRAFT(topic, Some(msg_id))` to `current_peer`; if fallback
-/// advertisers are queued, the timer re-arms at `now + fallback_delay` where
-/// `fallback_delay = max(primary_delay(current_peer), 120ms)` so the fallback
-/// waits for a full primary RTT reply window.
+/// expiry, we emit `GRAFT(topic, Some(msg_id))` to `current_peer`. If fallback
+/// advertisers are queued, the timer re-arms for the next one and holds a
+/// [`GraftReplyWindow`] for the peer just asked.
 struct PendingGraftTimer {
     deadline: Instant,
+    /// Next peer to ask.
     current_peer: PeerId,
-    fallback_peers: VecDeque<PeerId>,
+    /// Primary delay of `current_peer`; only read before the primary fires.
+    current_delay: Duration,
+    /// Remaining advertisers with their primary delays, in asking order.
+    fallback_peers: VecDeque<(PeerId, Duration)>,
     attempted_primary: bool,
     retry_count: u8,
+    reply_window: Option<GraftReplyWindow>,
+}
+
+/// Reply window of the GRAFT most recently fired by a [`PendingGraftTimer`].
+///
+/// Until the send outcome is known the fallback waits only
+/// `GRAFT_FALLBACK_DELAY_MIN` (120 ms). A confirmed send extends that to
+/// `reply_deadline`, a full RTT-aware window; an unsent GRAFT makes the
+/// fallback due on the next tick, since no reply can arrive.
+struct GraftReplyWindow {
+    peer: PeerId,
+    fired_at: Instant,
+    reply_deadline: Instant,
+}
+
+impl PendingGraftTimer {
+    /// Queue another advertiser. Before the primary fires, the fastest one goes
+    /// first and may bring the deadline forward. Afterwards arrivals join the
+    /// back, so a fast peer that was already asked cannot re-advertise its way
+    /// ahead of peers still waiting to be asked.
+    fn add_advertiser(&mut self, peer: PeerId, delay: Duration, now: Instant) {
+        if self.current_peer == peer || self.fallback_peers.iter().any(|(p, _)| *p == peer) {
+            return;
+        }
+        if self.attempted_primary {
+            self.fallback_peers.push_back((peer, delay));
+        } else if delay < self.current_delay {
+            // The displaced peer was the fastest so far, so it stays next in line.
+            self.fallback_peers
+                .push_front((self.current_peer, self.current_delay));
+            self.current_peer = peer;
+            self.current_delay = delay;
+            self.deadline = self.deadline.min(now + delay);
+        } else {
+            // After equal delays, so arrival order breaks ties.
+            let position = self.fallback_peers.partition_point(|(_, d)| *d <= delay);
+            self.fallback_peers.insert(position, (peer, delay));
+        }
+        self.fallback_peers.truncate(MAX_GRAFT_FALLBACK_PEERS);
+    }
+
+    /// Apply the send outcome of the GRAFT to `peer`. Ignored once a
+    /// GRAFT to a different peer has fired, so a stale outcome never cuts
+    /// another peer's window.
+    fn settle_graft_send(&mut self, peer: PeerId, sent: bool) {
+        if let Some(window) = self.reply_window.take_if(|w| w.peer == peer) {
+            self.deadline = if sent {
+                window.reply_deadline
+            } else {
+                window.fired_at
+            };
+        }
+    }
 }
 
 struct RecentGraftSent {
@@ -5636,9 +5692,9 @@ impl TopicState {
     }
 
     /// Arm an RTT-aware primary GRAFT timer for an unseen `msg_id` advertised
-    /// via `IHAVE` by a Wave-2 peer, or enqueue `peer` as a fallback advertiser
-    /// if a timer is already pending. Returns `true` when a new primary timer
-    /// was armed.
+    /// via `IHAVE` by a Wave-2 peer, or add `peer` to the pending timer's
+    /// advertisers (see [`PendingGraftTimer::add_advertiser`]). Returns `true`
+    /// when a new primary timer was armed.
     fn schedule_graft_timer_at(
         &mut self,
         msg_id: MessageIdType,
@@ -5649,27 +5705,24 @@ impl TopicState {
         if self.has_message(&msg_id) {
             return false;
         }
+        let clamped_delay = primary_delay.clamp(GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX);
         if let Some(timer) = self.pending_graft_timers.get_mut(&msg_id) {
-            if timer.current_peer != peer
-                && !timer.fallback_peers.contains(&peer)
-                && timer.fallback_peers.len() < MAX_GRAFT_FALLBACK_PEERS
-            {
-                timer.fallback_peers.push_back(peer);
-            }
+            timer.add_advertiser(peer, clamped_delay, now);
             return false;
         }
         if self.pending_graft_timers.len() >= MAX_IHAVE_BATCH_SIZE {
             return false;
         }
-        let clamped_delay = primary_delay.clamp(GRAFT_PRIMARY_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX);
         self.pending_graft_timers.insert(
             msg_id,
             PendingGraftTimer {
                 deadline: now + clamped_delay,
                 current_peer: peer,
+                current_delay: clamped_delay,
                 fallback_peers: VecDeque::new(),
                 attempted_primary: false,
                 retry_count: 0,
+                reply_window: None,
             },
         );
         true
@@ -5739,8 +5792,9 @@ impl TopicState {
     /// Returns `(peer, msg_id, is_fallback, has_more_fallbacks, retry_count)`
     /// tuples. Already-cached due timers are pruned without consuming `max_take`.
     /// Any remaining due timers above `max_take` stay armed for the next tick.
-    /// If fallback advertisers remain, re-arms the timer using
-    /// `fallback_delay_for_peer(&target)` clamped to `[120 ms, 1 s]`;
+    /// If fallback advertisers remain, re-arms the timer at the 120 ms floor
+    /// and records `fallback_delay_for_peer(&target)` (clamped to
+    /// `[120 ms, 1 s]`) as the reply window to apply once the GRAFT is sent;
     /// otherwise removes the timer once fired.
     fn take_due_graft_timers_at<F>(
         &mut self,
@@ -5774,12 +5828,17 @@ impl TopicState {
             let target = timer.current_peer;
             let is_fallback = timer.attempted_primary;
             let retry_count = timer.retry_count;
-            if let Some(next_peer) = timer.fallback_peers.pop_front() {
+            if let Some((next_peer, _)) = timer.fallback_peers.pop_front() {
                 let fallback_delay = fallback_delay_for_peer(&target)
                     .clamp(GRAFT_FALLBACK_DELAY_MIN, GRAFT_PRIMARY_DELAY_MAX);
                 timer.current_peer = next_peer;
                 timer.attempted_primary = true;
-                timer.deadline = now + fallback_delay;
+                timer.deadline = now + GRAFT_FALLBACK_DELAY_MIN;
+                timer.reply_window = Some(GraftReplyWindow {
+                    peer: target,
+                    fired_at: now,
+                    reply_deadline: now + fallback_delay,
+                });
                 fired.push((target, msg_id, is_fallback, true, retry_count));
             } else {
                 self.pending_graft_timers.remove(&msg_id);
@@ -15817,12 +15876,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 retry_count,
                 outcome,
             } => {
-                let Some(outcome) = outcome else {
+                let is_sent = matches!(outcome, Some(PeerSendOutcome::Sent { .. }));
+                if outcome.is_none() && !has_more_fallbacks {
                     // Permanent/non-retryable skip (missing session/cap or registered topic).
-                    return;
-                };
-                let is_sent = matches!(outcome, PeerSendOutcome::Sent { .. });
-                if has_more_fallbacks && !is_sent {
                     return;
                 }
                 let mut guard = topics.write_topic(&topic).await;
@@ -15833,10 +15889,16 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 if is_sent {
                     state.record_graft_sent(msg_id, peer, now);
                 }
-                if has_more_fallbacks
-                    || state.has_message(&msg_id)
-                    || state.pending_graft_timers.contains_key(&msg_id)
-                {
+                if has_more_fallbacks {
+                    if let Some(timer) = state.pending_graft_timers.get_mut(&msg_id) {
+                        timer.settle_graft_send(peer, is_sent);
+                    }
+                    return;
+                }
+                let Some(outcome) = outcome else {
+                    return;
+                };
+                if state.has_message(&msg_id) || state.pending_graft_timers.contains_key(&msg_id) {
                     return;
                 }
                 match outcome {
@@ -15882,9 +15944,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 PendingGraftTimer {
                                     deadline: now + backoff,
                                     current_peer: peer,
+                                    // Unused once `attempted_primary` is set.
+                                    current_delay: GRAFT_PRIMARY_DELAY_MAX,
                                     fallback_peers: VecDeque::new(),
                                     attempted_primary: true,
                                     retry_count: next_retry,
+                                    reply_window: None,
                                 },
                             );
                             graft_timers_pending.fetch_add(1, Ordering::AcqRel);
@@ -19933,7 +19998,7 @@ mod tests {
         }
 
         /// The next `count` sends to `peer` fail with a not-connected error.
-        fn fail_next_sends_to(&self, peer: PeerId, count: usize) {
+        pub(super) fn fail_next_sends_to(&self, peer: PeerId, count: usize) {
             self.not_connected
                 .lock()
                 .expect("not-connected lock")
@@ -40210,6 +40275,229 @@ mod wave1_136_tests {
         assert!(recv_tr.sent_frames()[before_fb..]
             .iter()
             .any(|(peer, _, wire)| *peer == p2.peer_id && control_batch::is_control_batch(wire)));
+    }
+
+    /// One receiver with Wave-2 sessions to peers advertising at the given SRTTs.
+    async fn graft_receiver_with_peers(
+        srtts_ms: &[u64],
+        t0: Instant,
+    ) -> (
+        PlumtreePubSub<RecordingTransport>,
+        Arc<RecordingTransport>,
+        Vec<PeerId>,
+    ) {
+        let recv_key = test_signing_key();
+        let recv_tr = RecordingTransport::new(recv_key.peer_id());
+        let recv = PlumtreePubSub::new_with_task_control(
+            recv_key.peer_id(),
+            Arc::clone(&recv_tr),
+            recv_key,
+            false,
+        );
+        let mut peers = Vec::new();
+        for &srtt in srtts_ms {
+            let key = test_signing_key();
+            let tr = RecordingTransport::new(key.peer_id());
+            let node =
+                PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&tr), key, false);
+            negotiate_wave2_pair(&recv, &recv_tr, &node, &tr, 1, t0).await;
+            recv_tr.set_peer_rtt(node.peer_id, Some(Duration::from_millis(srtt)));
+            peers.push(node.peer_id);
+        }
+        (recv, recv_tr, peers)
+    }
+
+    /// Drive 20 ms ticks from `t0` and return each GRAFT target actually
+    /// handed to the transport with its offset in ms.
+    async fn graft_timeline(
+        recv: &PlumtreePubSub<RecordingTransport>,
+        recv_tr: &RecordingTransport,
+        t0: Instant,
+        ticks_ms: std::ops::RangeInclusive<u64>,
+    ) -> Vec<(u64, PeerId)> {
+        let mut timeline = Vec::new();
+        for ms in ticks_ms.step_by(WAVE2_FAST_TICK_MS as usize) {
+            let before = recv_tr.sent_frames().len();
+            recv.drive_wave2_flush_at(t0 + Duration::from_millis(ms), false, ms)
+                .await;
+            timeline.extend(
+                recv_tr.sent_frames()[before..]
+                    .iter()
+                    .filter(|(_, _, wire)| control_batch::is_control_batch(wire))
+                    .map(|(peer, _, _)| (ms, *peer)),
+            );
+        }
+        timeline
+    }
+
+    #[tokio::test]
+    async fn wave2_graft_prefers_faster_advertiser_that_joins_before_primary_fires() {
+        let t0 = test_clock_epoch();
+        let topic = TopicId::new([0x61; 32]);
+        // 1 s peer advertises first, then 300 ms, then a 5 ms LAN peer at +20 ms.
+        let (recv, recv_tr, peers) = graft_receiver_with_peers(&[1_000, 300, 5], t0).await;
+        let (slow, mid, fast) = (peers[0], peers[1], peers[2]);
+        let id = [0x61; 32];
+        for (peer, at_ms) in [(slow, 0), (mid, 0), (fast, 20)] {
+            let at = t0 + Duration::from_millis(at_ms);
+            recv.handle_ihave_admitted_at(peer, topic, vec![id], at)
+                .await
+                .expect("ihave");
+        }
+        assert_eq!(recv.wave2_stats().graft_timer_armed, 1);
+
+        // Before: slow at 1000 ms, mid at 2000 ms, fast at 2480 ms.
+        // After: fast at 20 + 80 ms, mid 120 ms later, slow after mid's 470 ms window.
+        assert_eq!(
+            graft_timeline(&recv, &recv_tr, t0, 0..=2_600).await,
+            vec![(100, fast), (220, mid), (700, slow)]
+        );
+
+        // The deadline only moves earlier: a faster peer joining just before the
+        // primary fires takes the slot without postponing it.
+        let t1 = t0 + Duration::from_secs(5);
+        let id = [0x62; 32];
+        for (peer, at_ms) in [(mid, 0), (fast, 460)] {
+            let at = t1 + Duration::from_millis(at_ms);
+            recv.handle_ihave_admitted_at(peer, topic, vec![id], at)
+                .await
+                .expect("ihave");
+        }
+        assert_eq!(
+            graft_timeline(&recv, &recv_tr, t1, 0..=480).await,
+            vec![(480, fast)]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_graft_advertiser_queue_stays_bounded_and_keeps_fastest() {
+        let t0 = test_clock_epoch();
+        let topic = TopicId::new([0x63; 32]);
+        let (recv, _, _) = graft_receiver_with_peers(&[], t0).await;
+        let id = [0x63; 32];
+        let mut guard = recv.topics.write_topic(&topic).await;
+        let state = guard.entry(topic).or_insert_with(|| recv.new_topic_state());
+        // Slowest first: every arrival is faster than all before it.
+        for n in 0..20u8 {
+            let delay = Duration::from_millis(900 - u64::from(n) * 40);
+            state.schedule_graft_timer_at(id, PeerId::new([n + 1; 32]), delay, t0);
+        }
+        let timer = state.pending_graft_timers.get(&id).expect("timer");
+        assert_eq!(timer.current_peer, PeerId::new([20; 32]));
+        assert_eq!(timer.deadline, t0 + Duration::from_millis(140));
+        let queued: Vec<PeerId> = timer.fallback_peers.iter().map(|(p, _)| *p).collect();
+        let expected: Vec<PeerId> = (12..=19u8).rev().map(|n| PeerId::new([n; 32])).collect();
+        assert_eq!(queued, expected);
+        assert_eq!(queued.len(), MAX_GRAFT_FALLBACK_PEERS);
+    }
+
+    #[tokio::test]
+    async fn wave2_graft_readvertising_fast_peer_cannot_starve_waiting_fallbacks() {
+        let t0 = test_clock_epoch();
+        let topic = TopicId::new([0x65; 32]);
+        let (recv, recv_tr, peers) = graft_receiver_with_peers(&[5, 300, 400], t0).await;
+        let id = [0x65; 32];
+        for &peer in &peers {
+            recv.handle_ihave_admitted_at(peer, topic, vec![id], t0)
+                .await
+                .expect("ihave");
+        }
+        // The fast peer re-advertises every 40 ms but never delivers.
+        let mut asked = Vec::new();
+        for ms in (0..=800).step_by(40) {
+            let at = t0 + Duration::from_millis(ms);
+            recv.handle_ihave_admitted_at(peers[0], topic, vec![id], at)
+                .await
+                .expect("re-ihave");
+            asked.extend(graft_timeline(&recv, &recv_tr, t0, ms..=ms).await);
+        }
+        assert_eq!(
+            asked,
+            vec![(80, peers[0]), (200, peers[1]), (680, peers[2])]
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_unsent_primary_graft_advances_to_fallback_on_next_tick() {
+        let t0 = test_clock_epoch();
+        let topic = TopicId::new([0x64; 32]);
+        let id = [0x64; 32];
+
+        // NotConnected (transport error) and None (session gone), end to end.
+        for session_lost in [false, true] {
+            let (recv, recv_tr, peers) = graft_receiver_with_peers(&[600, 700], t0).await;
+            for &peer in &peers {
+                recv.handle_ihave_admitted_at(peer, topic, vec![id], t0)
+                    .await
+                    .expect("ihave");
+            }
+            if session_lost {
+                recv_tr.clear_session(peers[0]);
+            } else {
+                recv_tr.fail_next_sends_to(peers[0], 1);
+            }
+            // Primary fires at 920 ms and fails. Before: fallback at 1840 ms.
+            assert_eq!(
+                graft_timeline(&recv, &recv_tr, t0, 0..=2_000).await,
+                vec![(940, peers[1])],
+                "session_lost={session_lost}"
+            );
+            assert_eq!(recv.wave2_stats().graft_timer_primary_fired, 1);
+        }
+
+        // Every outcome at the completion handler, including the ones that need
+        // a real timeout or an exhausted egress budget to reproduce.
+        let sent = PeerSendOutcome::Sent {
+            observed: Duration::from_millis(1),
+        };
+        for (outcome, expected_ms) in [
+            (None, 0),
+            (Some(PeerSendOutcome::NotConnected), 0),
+            (Some(PeerSendOutcome::Deferred), 0),
+            (Some(PeerSendOutcome::TimedOut), 0),
+            (Some(sent), 920),
+        ] {
+            let (recv, _, peers) = graft_receiver_with_peers(&[600, 700], t0).await;
+            for &peer in &peers {
+                recv.handle_ihave_admitted_at(peer, topic, vec![id], t0)
+                    .await
+                    .expect("ihave");
+            }
+            let fired_at = t0 + Duration::from_millis(920);
+            let deadline = |state: &TopicState| state.pending_graft_timers[&id].deadline;
+            {
+                let mut guard = recv.topics.write_topic(&topic).await;
+                let state = guard.get_mut(&topic).expect("topic");
+                let fired =
+                    state.take_due_graft_timers_at(fired_at, 8, |_| Duration::from_millis(920));
+                assert_eq!(fired, vec![(peers[0], id, false, true, 0)]);
+                // A send that never reports back holds the fallback for 120 ms only.
+                assert_eq!(deadline(state), fired_at + GRAFT_FALLBACK_DELAY_MIN);
+            }
+            // The first completion settles the window; a repeat must be ignored.
+            for repeat in [outcome, Some(PeerSendOutcome::NotConnected)] {
+                PlumtreePubSub::<RecordingTransport>::apply_wave2_send_completion(
+                    &recv.topics,
+                    &recv.wave2_graft_timers_pending,
+                    Wave2SendCompletion::GraftSent {
+                        topic,
+                        peer: peers[0],
+                        msg_id: id,
+                        has_more_fallbacks: true,
+                        retry_count: 0,
+                        outcome: repeat,
+                    },
+                )
+                .await;
+                let guard = recv.topics.read_topic(&topic).await;
+                let state = guard.get(&topic).expect("topic");
+                assert_eq!(
+                    deadline(state),
+                    fired_at + Duration::from_millis(expected_ms),
+                    "{outcome:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

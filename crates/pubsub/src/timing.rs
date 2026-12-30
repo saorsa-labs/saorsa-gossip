@@ -206,7 +206,8 @@ impl PerPeerRttEntry {
 }
 
 impl PerPeerRttTracker {
-    /// Construct an empty tracker bounded at [`PER_PEER_RTT_MAX_PEERS`].
+    /// Construct an empty tracker bounded at 4,096 peers (least recently used
+    /// peers are evicted first).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -281,36 +282,32 @@ impl PerPeerRttTracker {
         }
     }
 
-    /// Drop entries for peers that are no longer in `connected` so stale path
-    /// RTT and send-duration state never survive disconnects.
+    /// Clear cached transport SRTT for peers that are no longer in `connected`
+    /// (and drop SRTT-only slots). Send-duration history is kept so a brief
+    /// flap does not reset [`Self::adaptive_timeout`] to its cold default.
     pub(crate) fn retain_connected(&self, connected: &HashSet<PeerId>) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let disconnected: Vec<PeerId> = guard
-            .iter()
-            .filter_map(|(peer, _)| (!connected.contains(peer)).then_some(*peer))
-            .collect();
-        for peer in disconnected {
-            guard.pop(&peer);
-        }
+        self.clear_srtt_where(|peer, _| !connected.contains(peer));
     }
 
     /// Clear expired transport SRTT entries (and drop SRTT-only slots).
     pub(crate) fn prune_expired_srtt_at(&self, now: Instant) {
+        self.clear_srtt_where(|_, at| now.saturating_duration_since(at) >= PEER_SRTT_TTL);
+    }
+
+    fn clear_srtt_where(&self, is_stale: impl Fn(&PeerId, Instant) -> bool) {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         let mut empty_peers = Vec::new();
         for (peer, entry) in guard.iter_mut() {
-            if let Some((_, observed_at)) = entry.explicit_srtt {
-                if now.saturating_duration_since(observed_at) >= PEER_SRTT_TTL {
-                    entry.explicit_srtt = None;
-                    if entry.filled == 0 {
-                        empty_peers.push(*peer);
-                    }
+            if entry
+                .explicit_srtt
+                .is_some_and(|(_, observed_at)| is_stale(peer, observed_at))
+            {
+                entry.explicit_srtt = None;
+                if entry.filled == 0 {
+                    empty_peers.push(*peer);
                 }
             }
         }
@@ -991,7 +988,7 @@ mod tests {
         );
         assert_eq!(t.peer_count(), 3);
 
-        // Disconnect pruning drops all non-connected peers.
+        // Disconnect pruning drops all non-connected SRTT-only peers.
         let keep: HashSet<PeerId> = [p(15)].into_iter().collect();
         t.retain_connected(&keep);
         assert_eq!(t.peer_count(), 1);
@@ -1002,5 +999,23 @@ mod tests {
         t.clear_srtt(&p(15));
         assert_eq!(t.srtt_at(&p(15), t0), None);
         assert_eq!(t.peer_count(), 0);
+    }
+
+    #[test]
+    fn disconnect_clears_srtt_but_keeps_adaptive_timeout_history() {
+        let t = PerPeerRttTracker::new();
+        let now = test_epoch();
+        let cold = Duration::from_secs(4);
+        // A slow peer has earned the 10 s ceiling (2.5 * 4 s p95).
+        t.record_at(p(1), Duration::from_secs(4), now);
+        t.set_srtt_at(p(1), Duration::from_millis(300), now);
+        assert_eq!(t.adaptive_timeout(&p(1), cold), PER_PEER_TIMEOUT_CEILING);
+
+        t.retain_connected(&HashSet::new());
+
+        assert_eq!(t.srtt_at(&p(1), now), None);
+        assert_eq!(t.sample_count(&p(1)), 1);
+        // Before: 4 s cold default.
+        assert_eq!(t.adaptive_timeout(&p(1), cold), PER_PEER_TIMEOUT_CEILING);
     }
 }

@@ -7226,6 +7226,7 @@ impl TopicState {
     fn evict_not_connected_peer(&mut self, peer: PeerId) -> NotConnectedEviction {
         let eager = self.eager_peers.remove(&peer);
         let lazy = self.lazy_peers.remove(&peer);
+        self.legacy_ihave_owed.remove(&peer);
         self.late_local_offers.remove(&peer);
         // PR #106 review r3: custody and in-flight reply claims do not
         // outlive the connection (the disconnect transition).
@@ -7296,6 +7297,7 @@ impl TopicState {
         }
 
         if self.lazy_peers.remove(&peer) {
+            self.legacy_ihave_owed.remove(&peer);
             self.eager_peers.insert(peer);
             debug!(peer_id = %peer, "GRAFT: moved peer from lazy to eager");
             true
@@ -15950,6 +15952,19 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             || !env.late_rotation.skip_normal_bulk_lazy;
                         let mut unsampled_legacy: Vec<PeerId> = Vec::new();
                         if include_lazy_peers {
+                            if !state.legacy_ihave_owed.is_empty() {
+                                let lazy_peers = &state.lazy_peers;
+                                let advertised = &state.ihave_advertised;
+                                state.legacy_ihave_owed.retain(|peer| {
+                                    lazy_peers.contains(peer)
+                                        && !transport.supports_unsigned_control_v1(*peer)
+                                        && batch.iter().any(|id| {
+                                            !advertised
+                                                .get(id)
+                                                .is_some_and(|peers| peers.contains(peer))
+                                        })
+                                });
+                            }
                             if !is_critical
                                 && unregistered
                                 && state.lazy_peers.len() > WAVE2_D_LAZY_CAP
@@ -15961,11 +15976,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 );
                                 // Peers still owed an earlier sampled advert
                                 // join this sample on top of the cap.
-                                let lazy_peers = &state.lazy_peers;
-                                state.legacy_ihave_owed.retain(|peer| {
-                                    lazy_peers.contains(peer)
-                                        && !transport.supports_unsigned_control_v1(*peer)
-                                });
                                 for peer in state.legacy_ihave_owed.iter().copied() {
                                     if !lazy_selected.contains(&peer) {
                                         lazy_selected.push(peer);
@@ -16085,7 +16095,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     state.legacy_ihave_owed.remove(&peer);
                                 }
                             }
-                            cb_targets.retain(|peer| state.ihave_target_pending(&batch, *peer));
+                            cb_targets.retain(|peer| {
+                                if state.ihave_target_pending(&batch, *peer) {
+                                    true
+                                } else {
+                                    state.legacy_ihave_owed.remove(peer);
+                                    false
+                                }
+                            });
                             legacy_targets
                                 .retain(|peer| state.ihave_target_pending(&non_v3_batch, *peer));
                             let pushed_cb = !cb_targets.is_empty();
@@ -16154,8 +16171,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             // Only meaningful when an advert could have been
                             // byte-deferred or partially handed off across passes.
                             if env.egress_limiter.enforcing() || unregistered {
-                                ihave_targets
-                                    .retain(|peer| state.ihave_target_pending(&batch, *peer));
+                                ihave_targets.retain(|peer| {
+                                    if state.ihave_target_pending(&batch, *peer) {
+                                        true
+                                    } else {
+                                        state.legacy_ihave_owed.remove(peer);
+                                        false
+                                    }
+                                });
                             }
                             if unregistered && ihave_targets.is_empty() {
                                 for peer in &unsampled_legacy {
@@ -16606,7 +16629,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 "IHAVE"
             };
             let flush_priority = env.send_path.admission.registry().priority_for(&topic_id);
-            let frames = transport.wire_bytes_for_peers(&ihave_targets, &bytes, flush_priority);
+            // Preserve main's unhinted `control_batch` wire encoding for
+            // unsigned IWANT/IHAVE frames emitted by this flusher on
+            // Critical/Bulk topics; signed frames continue through
+            // `wire_bytes_for_peers` (key-cache Ref + negotiated hints).
+            let frames = if use_unsigned_control {
+                HashMap::new()
+            } else {
+                transport.wire_bytes_for_peers(&ihave_targets, &bytes, flush_priority)
+            };
             let (reserved_targets, budget_deferred) = Self::reserve_recovery_targets_encoded(
                 env.egress_limiter,
                 topic_id,

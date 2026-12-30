@@ -2,7 +2,9 @@
 //! (reducing signed IHAVE control frames without dropping legacy wire support
 //! or weakening authentication).
 
-use super::key_cache::{Control, KeyCache, CAP_UNSIGNED_CONTROL_V1, LOCAL_WAVE2_CAPS};
+use super::key_cache::{
+    Control, KeyCache, CAP_PRIORITY_HINT_V1, CAP_UNSIGNED_CONTROL_V1, LOCAL_WAVE2_CAPS,
+};
 use super::tests::{test_peer_id, test_signing_key, RecordingTransport};
 use super::wave1_136_tests::negotiate_wave2_pair;
 use super::*;
@@ -215,9 +217,11 @@ fn key_cache_handshake_recovers_from_dropped_hello_and_dropped_caps_ack() {
     assert!(!a2.supports_cap(sa, CAP_UNSIGNED_CONTROL_V1));
     assert!(!b2.supports_cap(sb, CAP_UNSIGNED_CONTROL_V1));
 
-    // After backoff, A retries (first a Hello safety probe since caps_received
-    // is false, then Capabilities { acked_peer_flags: None }), waking B to
-    // re-send its confirmation echo.
+    // After backoff, A (which still has `caps_received == false`) retries only
+    // `Hello` so legacy peers never see a second `Capabilities` probe, while B
+    // (which has `caps_received == true`) retries its confirmation echo
+    // `Capabilities { acked_peer_flags: Some(A) }`. Receiving B's echo lets A
+    // confirm Wave 2 and reply with its own echo so both sides converge.
     let mut t = now;
     for step_secs in [1u64, 2, 4, 8] {
         t += Duration::from_secs(step_secs);
@@ -518,6 +522,75 @@ async fn budget_deferred_legacy_advert_survives_resampling() {
         );
     }
     assert!(pending_ids(&pubsub, topic).await.is_empty());
+
+    // Cleanup edge case 1: an owed peer already satisfied via another path
+    // (`!ihave_target_pending`) is dropped from `legacy_ihave_owed` on the
+    // next flush even while `pending_ihave` stays non-empty.
+    let id2 = [0xE3; 32];
+    queue_ihave(&pubsub, topic, id2, &wave2_peers).await;
+    {
+        let mut topics = pubsub.topics.write_topic(&topic).await;
+        let state = topics.get_mut(&topic).expect("topic");
+        state.legacy_ihave_owed.insert(legacy_peers[0]);
+        state.record_ihave_handoff(&[id2], legacy_peers[0]);
+        state.legacy_ihave_owed.insert(legacy_peers[1]);
+        state.legacy_ihave_owed.insert(legacy_peers[2]);
+    }
+    pubsub.egress_limiter.refill_one_second_for_test();
+    flush(&pubsub, &mut rotation).await;
+    {
+        let topics = pubsub.topics.read_topic(&topic).await;
+        let state = topics.get(&topic).expect("topic");
+        assert!(
+            !state.pending_ihave.is_empty(),
+            "one owed peer remains budget-deferred so pending_ihave is still non-empty"
+        );
+        assert!(
+            !state.legacy_ihave_owed.contains(&legacy_peers[0]),
+            "already-satisfied peer must be pruned from legacy_ihave_owed"
+        );
+    }
+
+    // Cleanup edge case 2: when `lazy_peers.len() <= WAVE2_D_LAZY_CAP`, a
+    // peer removed from `lazy_peers` is still pruned from `legacy_ihave_owed`
+    // while `pending_ihave` remains non-empty.
+    let removed_legacy = legacy_peers[0];
+    let kept_legacy_a = legacy_peers[1];
+    let kept_legacy_b = legacy_peers[2];
+    {
+        let mut topics = pubsub.topics.write_topic(&topic).await;
+        let state = topics.get_mut(&topic).expect("topic");
+        state.lazy_peers.clear();
+        state.lazy_peers.insert(kept_legacy_a);
+        state.lazy_peers.insert(kept_legacy_b);
+        state.legacy_ihave_owed.insert(removed_legacy);
+        state.legacy_ihave_owed.insert(kept_legacy_a);
+        state.legacy_ihave_owed.insert(kept_legacy_b);
+        // Ensure both kept peers are pending for a fresh id so one stays
+        // budget-deferred and `pending_ihave` stays non-empty after the flush.
+        let id3 = [0xE4; 32];
+        state.pending_ihave.clear();
+        state.ihave_advertised.clear();
+        state.push_pending_ihave(id3);
+    }
+    pubsub.egress_limiter.refill_one_second_for_test();
+    flush(&pubsub, &mut rotation).await;
+    {
+        let topics = pubsub.topics.read_topic(&topic).await;
+        let state = topics.get(&topic).expect("topic");
+        assert!(
+            state.lazy_peers.len() <= WAVE2_D_LAZY_CAP,
+            "test precondition: lazy_peers <= cap"
+        );
+        assert!(
+            !state.pending_ihave.is_empty(),
+            "one kept peer remains budget-deferred so pending_ihave is still non-empty"
+        );
+        assert!(
+            !state.legacy_ihave_owed.contains(&removed_legacy),
+            "peer removed from lazy_peers must be pruned from legacy_ihave_owed even when lazy_peers <= cap"
+        );
+    }
 }
 
 #[tokio::test]
@@ -575,7 +648,7 @@ async fn flush_ihave_uses_unsigned_control_for_wave2_late_offers_and_retained_an
         );
         state.eager_peers.insert(wave2_id);
         // The offer covers messages cached before its cutoff.
-        state.queue_late_local_offer(wave2_id, Instant::now());
+        state.queue_late_local_offer(wave2_id, now + Duration::from_secs(1));
     }
 
     let before_stats = local.wave2_stats();
@@ -689,6 +762,252 @@ async fn flush_ihave_uses_unsigned_control_for_wave2_late_offers_and_retained_an
     assert_eq!(registered_frames.len(), 1);
     assert!(!control_batch::is_control_batch(&registered_frames[0]));
     assert!(registered_frames[0].len() > 3_000);
+}
+
+/// Preserves `main`'s wire encoding in `flush_ihave_batches` on `Critical` and
+/// `Bulk` topics when `CAP_PRIORITY_HINT_V1` is negotiated: unsigned control
+/// frames (`IWANT`, retained-announce `IHAVE`, late-offer `IHAVE`) travel as
+/// raw `control_batch` frames without the 7-byte priority hint prefix, while
+/// signed legacy-compat `IHAVE`s continue through `wire_bytes_for_peers`.
+#[tokio::test]
+async fn flush_ihave_preserves_unhinted_encoding_for_critical_and_bulk_unsigned_control() {
+    let local_key = test_signing_key();
+    let local_id = local_key.peer_id();
+    let wave2_key = test_signing_key();
+    let wave2_id = wave2_key.peer_id();
+
+    let local_tr = RecordingTransport::new(local_id);
+    let wave2_tr = RecordingTransport::new(wave2_id);
+    local_tr.set_connected_peer_ids(vec![wave2_id]);
+    wave2_tr.set_connected_peer_ids(vec![local_id]);
+
+    let local =
+        PlumtreePubSub::new_with_task_control(local_id, Arc::clone(&local_tr), local_key, false);
+    let wave2 =
+        PlumtreePubSub::new_with_task_control(wave2_id, Arc::clone(&wave2_tr), wave2_key, false);
+
+    let now = Instant::now();
+    negotiate_wave2_pair(&local, &local_tr, &wave2, &wave2_tr, 1, now).await;
+    assert!(
+        local.peer_supports_cap(wave2_id, CAP_UNSIGNED_CONTROL_V1),
+        "test precondition: CAP_UNSIGNED_CONTROL_V1 negotiated"
+    );
+    assert!(
+        local.peer_supports_cap(wave2_id, CAP_PRIORITY_HINT_V1),
+        "test precondition: CAP_PRIORITY_HINT_V1 negotiated"
+    );
+
+    let critical_topic = TopicId::new([0xC7; 32]);
+    let bulk_topic = TopicId::new([0xB7; 32]);
+    local
+        .admission()
+        .registry()
+        .register(critical_topic, TopicPriority::Critical);
+    local
+        .admission()
+        .registry()
+        .register(bulk_topic, TopicPriority::Bulk);
+
+    let crit_iwant_id = [0x11; 32];
+    let crit_retained_id = [0x12; 32];
+    let crit_late_id = [0x13; 32];
+    let bulk_iwant_id = [0x21; 32];
+    let bulk_retained_id = [0x22; 32];
+    let bulk_late_id = [0x23; 32];
+
+    for (topic, iwant_id, retained_id, late_id) in [
+        (
+            critical_topic,
+            crit_iwant_id,
+            crit_retained_id,
+            crit_late_id,
+        ),
+        (bulk_topic, bulk_iwant_id, bulk_retained_id, bulk_late_id),
+    ] {
+        let mut topics = local.topics.write_topic(&topic).await;
+        let state = topics
+            .entry(topic)
+            .or_insert_with(|| local.new_topic_state());
+
+        // 1. Deferred IWANT (already existed as unsigned control on `main`).
+        state.outstanding_iwants.insert(
+            iwant_id,
+            OutstandingIwant {
+                peer: wave2_id,
+                requested_at: now,
+                retry_pending: true,
+                failures: 0,
+                retry_not_before: None,
+            },
+        );
+        assert!(state.retain_deferred_iwant(wave2_id, &[iwant_id], now));
+
+        // 2. Retained announce IHAVE (newly unsigned for Wave-2 peers).
+        let mut hdr_retained = MessageHeader::new(topic, MessageKind::Eager, 10);
+        hdr_retained.msg_id = retained_id;
+        state.cache_message(
+            retained_id,
+            Bytes::from_static(b"retained-payload"),
+            hdr_retained,
+            false,
+        );
+        state.queue_retained_announce(retained_id, &[wave2_id], now);
+        state.consume_flushed_ihave_batch(&[retained_id]);
+
+        // 3. Late local offer IHAVE (newly unsigned for Wave-2 peers).
+        let mut hdr_late = MessageHeader::new(topic, MessageKind::Eager, 10);
+        hdr_late.msg_id = late_id;
+        state.cache_message(
+            late_id,
+            Bytes::from_static(b"late-local-payload"),
+            hdr_late,
+            true,
+        );
+        state.eager_peers.insert(wave2_id);
+        state.queue_late_local_offer(wave2_id, now + Duration::from_secs(1));
+    }
+
+    let before_stats = local.wave2_stats();
+    let frames_before = local_tr.sent_frames().len();
+    let mut rotation = LateOfferRotation::default();
+    flush(&local, &mut rotation).await;
+
+    let sent_frames: Vec<Bytes> = local_tr
+        .sent_frames()
+        .into_iter()
+        .skip(frames_before)
+        .filter(|(p, _, _)| *p == wave2_id)
+        .map(|(_, _, b)| b)
+        .collect();
+    assert_eq!(
+        sent_frames.len(),
+        6,
+        "expected 3 unsigned control frames on Critical and 3 on Bulk"
+    );
+
+    let expected_ops = vec![
+        control_batch::HopControlOp::IWant {
+            topic: critical_topic,
+            msg_ids: vec![crit_iwant_id],
+        },
+        control_batch::HopControlOp::IHave {
+            topic: critical_topic,
+            msg_ids: vec![crit_retained_id],
+        },
+        control_batch::HopControlOp::IHave {
+            topic: critical_topic,
+            msg_ids: vec![crit_late_id],
+        },
+        control_batch::HopControlOp::IWant {
+            topic: bulk_topic,
+            msg_ids: vec![bulk_iwant_id],
+        },
+        control_batch::HopControlOp::IHave {
+            topic: bulk_topic,
+            msg_ids: vec![bulk_retained_id],
+        },
+        control_batch::HopControlOp::IHave {
+            topic: bulk_topic,
+            msg_ids: vec![bulk_late_id],
+        },
+    ];
+    let expected_wire_set: HashSet<Bytes> = expected_ops
+        .into_iter()
+        .map(|op| control_batch::encode_control_batch(vec![op]).expect("encode expected op"))
+        .collect();
+
+    let wave2_session_from_local = wave2_tr
+        .authenticated_session(local_id)
+        .expect("wave2 authenticated session for local");
+    let mut observed_wire_set: HashSet<Bytes> = HashSet::new();
+    let mut total_wire_bytes = 0usize;
+    for frame in &sent_frames {
+        assert!(
+            !key_cache::has_priority_hint(frame),
+            "unsigned control frame from flush_ihave_batches must NOT carry a 7-byte priority hint"
+        );
+        assert!(
+            control_batch::is_control_batch(frame),
+            "unsigned control frame must start directly with control-batch magic"
+        );
+        assert!(
+            expected_wire_set.contains(frame),
+            "wire bytes must match exact unhinted control_batch encoding"
+        );
+        total_wire_bytes += frame.len();
+        observed_wire_set.insert(frame.clone());
+        // Receiver must accept every unhinted unsigned control frame end-to-end.
+        wave2
+            .handle_authenticated_message(wave2_session_from_local, frame.clone())
+            .await
+            .expect("Wave-2 receiver must accept unhinted unsigned control frame");
+    }
+    assert_eq!(observed_wire_set, expected_wire_set);
+
+    let after_stats = local.wave2_stats();
+    assert_eq!(
+        after_stats.unsigned_control_batches_sent - before_stats.unsigned_control_batches_sent,
+        6
+    );
+    assert_eq!(
+        after_stats.unsigned_control_bytes_sent - before_stats.unsigned_control_bytes_sent,
+        total_wire_bytes as u64
+    );
+
+    // Signed path check: a registered legacy-compat Critical topic stays signed
+    // and still passes through `wire_bytes_for_peers` (preserving `main`'s
+    // signed encoding with the negotiated priority hint).
+    let spec = crate::compat::SignedKvTopic::new(
+        "fixture/signed-ihave-critical-hint",
+        crate::compat::SignedKvFamily::Delta,
+        1,
+        [local_id],
+    )
+    .expect("spec");
+    let registered_critical = spec.topic();
+    local.legacy_migration().register(spec).expect("register");
+    local
+        .admission()
+        .registry()
+        .register(registered_critical, TopicPriority::Critical);
+    {
+        let mut topics = local.topics.write_topic(&registered_critical).await;
+        let state = topics
+            .entry(registered_critical)
+            .or_insert_with(|| local.new_topic_state());
+        let mut hdr = MessageHeader::new(registered_critical, MessageKind::Eager, 10);
+        hdr.msg_id = crit_retained_id;
+        state.cache_message(
+            crit_retained_id,
+            Bytes::from_static(b"registered-critical"),
+            hdr,
+            false,
+        );
+        state.queue_retained_announce(crit_retained_id, &[wave2_id], now);
+        state.consume_flushed_ihave_batch(&[crit_retained_id]);
+    }
+    let before_reg = local_tr.sent_frames().len();
+    flush(&local, &mut rotation).await;
+    let reg_frames: Vec<Bytes> = local_tr
+        .sent_frames()
+        .into_iter()
+        .skip(before_reg)
+        .filter(|(p, _, _)| *p == wave2_id)
+        .map(|(_, _, b)| b)
+        .collect();
+    assert_eq!(reg_frames.len(), 1);
+    assert!(
+        key_cache::has_priority_hint(&reg_frames[0]),
+        "signed Critical IHAVE to CAP_PRIORITY_HINT_V1 peer retains wire_bytes_for_peers priority hint"
+    );
+    let (stripped_priority, inner) =
+        key_cache::strip_priority_hint(&reg_frames[0]).expect("strip priority hint");
+    assert_eq!(stripped_priority, Some(TopicPriority::Critical));
+    assert!(!control_batch::is_control_batch(inner));
+    assert!(
+        reg_frames[0].len() > 3_000,
+        "registered legacy-compat IHAVE remains signed"
+    );
 }
 
 #[tokio::test]

@@ -96,27 +96,209 @@ async fn pending_ids(
     state.pending_ihave.iter().copied().collect()
 }
 
-/// Deliver every control frame `from` has due at `t` to `to`.
-fn pump(
-    from: &mut KeyCache,
-    from_session: AuthenticatedSession,
-    to: &mut KeyCache,
-    to_session: AuthenticatedSession,
-    t: Instant,
-) {
-    while let Some(ctrl) = from.next_control(from_session, t) {
-        from.control_result(from_session, &ctrl, true);
-        match ctrl {
-            Control::Hello { .. } => to.received_hello(to_session),
-            Control::Capabilities {
-                flags,
-                acked_peer_flags,
-            } => to
-                .received_capabilities(to_session, flags, acked_peer_flags)
-                .expect("capabilities accepted"),
-            _ => {}
+/// Flusher tick used to drive [`HandshakePair`].
+const CONTROL_TICK: Duration = Duration::from_millis(250);
+
+/// Two nodes running the production control path in both directions: the
+/// flusher pass, signed frames on the transport, then the authenticated
+/// receive entry point. Only the clock and the link delay are simulated.
+struct HandshakePair {
+    pubsubs: [PlumtreePubSub<RecordingTransport>; 2],
+    transports: [Arc<RecordingTransport>; 2],
+    /// One-way delay of frames sent by each node.
+    delays: [Duration; 2],
+    /// Frames sent by each node: (sent at, already delivered).
+    links: [Vec<(Duration, bool)>; 2],
+    start: Instant,
+    elapsed: Duration,
+}
+
+impl HandshakePair {
+    fn new(delays: [Duration; 2]) -> Self {
+        let keys = [test_signing_key(), test_signing_key()];
+        let transports = [0, 1].map(|i| RecordingTransport::new(keys[i].peer_id()));
+        let mut nodes = keys.into_iter().zip(&transports).map(|(key, transport)| {
+            PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(transport), key, false)
+        });
+        let pubsubs = [nodes.next().expect("node 0"), nodes.next().expect("node 1")];
+        drop(nodes);
+        Self {
+            pubsubs,
+            transports,
+            delays,
+            links: [Vec::new(), Vec::new()],
+            start: Instant::now(),
+            elapsed: Duration::ZERO,
         }
     }
+
+    /// `node`'s view of its session with the other node.
+    fn session(&self, node: usize) -> AuthenticatedSession {
+        session(self.pubsubs[1 - node].peer_id, 1)
+    }
+
+    /// Register the session on `node`'s transport and observe it by sending
+    /// ordinary traffic, as production does.
+    fn connect(&self, node: usize) {
+        let peer = self.session(node).peer;
+        self.transports[node].set_session(peer, 1);
+        self.pubsubs[node].transport.wire_bytes_for_peer(
+            peer,
+            &Bytes::from_static(b"frame"),
+            TopicPriority::Normal,
+        );
+    }
+
+    async fn flush_control(&mut self, node: usize) {
+        let pubsub = &self.pubsubs[node];
+        let now = self.start + self.elapsed;
+        assert!(
+            PlumtreePubSub::<RecordingTransport>::flush_key_cache_controls(
+                &pubsub.key_cache,
+                &pubsub.transport,
+                &pubsub.signing_key,
+                &pubsub.egress_limiter,
+                &pubsub.stage_stats,
+                || now,
+            )
+            .await
+        );
+        let sent = self.transports[node].sent_frames().len();
+        self.links[node].resize(sent, (self.elapsed, false));
+    }
+
+    /// Deliver `node`'s frames that are due; returns each receive result.
+    async fn deliver_from(&mut self, node: usize) -> Vec<Result<()>> {
+        let frames = self.transports[node].sent_frames();
+        let receiver_session = self.session(1 - node);
+        let mut results = Vec::new();
+        for (index, (_, _, wire)) in frames.into_iter().enumerate() {
+            let (sent_at, delivered) = self.links[node][index];
+            if delivered || sent_at + self.delays[node] > self.elapsed {
+                continue;
+            }
+            self.links[node][index].1 = true;
+            results.push(
+                self.pubsubs[1 - node]
+                    .handle_authenticated_message(receiver_session, wire)
+                    .await,
+            );
+        }
+        results
+    }
+
+    /// Run both flushers and links until `until` after the start.
+    async fn run_until(&mut self, until: Duration) {
+        loop {
+            // A received control wakes the flusher, so settle within the tick.
+            loop {
+                let mut delivered = 0;
+                for node in [0, 1] {
+                    self.flush_control(node).await;
+                    for result in self.deliver_from(node).await {
+                        result.expect("control frame accepted");
+                        delivered += 1;
+                    }
+                }
+                if delivered == 0 {
+                    break;
+                }
+            }
+            if self.elapsed >= until {
+                return;
+            }
+            self.elapsed += CONTROL_TICK;
+        }
+    }
+
+    /// (`Hello`, `Capabilities`) frames `node` has put on the wire.
+    fn sent_controls(&self, node: usize) -> (usize, usize) {
+        let mut counts = (0, 0);
+        for message in self.transports[node]
+            .sent_messages_of_kind_to(self.session(node).peer, MessageKind::Ping)
+        {
+            let payload = message.payload.expect("control payload");
+            match super::key_cache::decode_control(&payload).expect("control") {
+                Control::Hello { .. } => counts.0 += 1,
+                Control::Capabilities { .. } => counts.1 += 1,
+                other => panic!("unexpected control {other:?}"),
+            }
+        }
+        counts
+    }
+
+    fn supports_v3(&self, node: usize) -> bool {
+        let cache = self.pubsubs[node].key_cache.lock().expect("key_cache");
+        cache.supports_v3(self.session(node))
+    }
+
+    fn supports_wave2(&self, node: usize) -> bool {
+        let cache = self.pubsubs[node].key_cache.lock().expect("key_cache");
+        cache.supports_cap(self.session(node), CAP_UNSIGNED_CONTROL_V1)
+    }
+}
+
+/// The mixed-fleet CI race: a peer with Wave 2 disabled repeats `Hello`
+/// because ours is late. It never sends `Capabilities`, so it must still see
+/// exactly one probe.
+#[tokio::test]
+async fn late_hello_to_caps_disabled_peer_sends_one_capabilities_probe() {
+    // (delay of our frames, Hellos the peer sends before ours arrives)
+    for (delay_ms, peer_hellos) in [(0, 1), (1_500, 2), (20_000, 5)] {
+        let mut pair = HandshakePair::new([Duration::from_millis(delay_ms), Duration::ZERO]);
+        pair.pubsubs[1].set_wave2_capabilities_enabled(false);
+        pair.connect(0);
+        pair.connect(1);
+        pair.run_until(Duration::from_secs(60)).await;
+
+        assert_eq!(
+            pair.sent_controls(1),
+            (peer_hellos, 0),
+            "delay {delay_ms} ms: the peer must repeat Hello until ours arrives"
+        );
+        assert_eq!(
+            pair.sent_controls(0),
+            (5, 1),
+            "delay {delay_ms} ms: bounded Hello retries and one Capabilities probe"
+        );
+        for node in [0, 1] {
+            assert!(pair.supports_v3(node), "delay {delay_ms} ms, node {node}");
+            assert!(!pair.supports_wave2(node));
+        }
+    }
+}
+
+#[tokio::test]
+async fn wave2_pair_converges_through_production_path_after_late_hello() {
+    let mut pair = HandshakePair::new([Duration::from_millis(1_500), Duration::ZERO]);
+    pair.connect(0);
+    pair.connect(1);
+    pair.run_until(Duration::from_secs(5)).await;
+    assert!(pair.supports_wave2(0) && pair.supports_wave2(1));
+
+    let settled = [pair.sent_controls(0), pair.sent_controls(1)];
+    pair.run_until(Duration::from_secs(60)).await;
+    assert_eq!(
+        [pair.sent_controls(0), pair.sent_controls(1)],
+        settled,
+        "no handshake frames after confirmation"
+    );
+}
+
+#[tokio::test]
+async fn wave2_pair_recovers_after_receiver_drops_hello_as_stale_session() {
+    let mut pair = HandshakePair::new([Duration::ZERO; 2]);
+    // Node 1 has not registered the connection yet, so it drops our Hello.
+    pair.connect(0);
+    pair.flush_control(0).await;
+    let dropped = pair.deliver_from(0).await;
+    assert!(matches!(dropped.as_slice(), [Err(_)]), "{dropped:?}");
+    pair.run_until(Duration::from_millis(500)).await;
+    assert!(!pair.supports_v3(0));
+
+    pair.connect(1);
+    pair.run_until(Duration::from_secs(2)).await;
+    assert!(pair.supports_wave2(0) && pair.supports_wave2(1));
 }
 
 #[test]
@@ -274,9 +456,10 @@ fn key_cache_handshake_recovers_from_dropped_hello_and_dropped_caps_ack() {
         "no further handshake frames after confirmation"
     );
 
-    // Case 3: both Hellos arrive but BOTH initial Capabilities are lost, so
-    // neither side knows the other speaks Wave 2. The Hello retry must prompt a
-    // re-advertisement without sending a speculative second Capabilities.
+    // Case 3: both Hellos arrive but BOTH initial Capabilities are lost. Neither
+    // side can tell the other from a peer with Wave 2 disabled, so they must
+    // stay on signed v3 frames rather than send a second Capabilities probe.
+    let (mut sa, mut sb) = (sa, sb);
     let mut a3 = KeyCache::default();
     let mut b3 = KeyCache::default();
     a3.observe_session(sa, now);
@@ -289,15 +472,25 @@ fn key_cache_handshake_recovers_from_dropped_hello_and_dropped_caps_ack() {
         assert!(matches!(lost_caps, Control::Capabilities { .. }));
         cache.control_result(s, &lost_caps, true);
     }
-    let t = now + Duration::from_secs(1);
-    for _ in 0..3 {
-        pump(&mut a3, sa, &mut b3, sb, t);
-        pump(&mut b3, sb, &mut a3, sa, t);
+    let mut hellos = 0usize;
+    for secs in 1..=60u64 {
+        let t = now + Duration::from_secs(secs);
+        for _ in 0..2 {
+            while let Some(ctrl) = a3.next_control(sa, t) {
+                assert!(matches!(ctrl, Control::Hello { .. }), "{ctrl:?}");
+                a3.control_result(sa, &ctrl, true);
+                b3.received_hello(sb);
+                hellos += 1;
+            }
+            std::mem::swap(&mut a3, &mut b3);
+            std::mem::swap(&mut sa, &mut sb);
+        }
     }
-    assert!(a3.supports_cap(sa, CAP_UNSIGNED_CONTROL_V1));
-    assert!(b3.supports_cap(sb, CAP_UNSIGNED_CONTROL_V1));
-    assert!(a3.next_control(sa, t + Duration::from_secs(60)).is_none());
-    assert!(b3.next_control(sb, t + Duration::from_secs(60)).is_none());
+    assert_eq!(hellos, 8, "four bounded Hello retries per side");
+    for (cache, s) in [(&a3, sa), (&b3, sb)] {
+        assert!(cache.supports_v3(s));
+        assert!(!cache.supports_cap(s, CAP_UNSIGNED_CONTROL_V1));
+    }
 }
 
 #[test]

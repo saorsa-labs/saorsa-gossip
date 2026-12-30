@@ -8689,33 +8689,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             continue;
                         }
                     }
-                    let sessions = match cache.lock() {
-                        Ok(guard) => guard.sessions(),
-                        Err(_) => break,
-                    };
-                    for session in sessions {
-                        if transport.authenticated_session(session.peer) != Some(session) {
-                            if let Ok(mut guard) = cache.lock() { guard.forget_stale(session); }
-                            continue;
-                        }
-                        loop {
-                            let control = match cache.lock() {
-                                Ok(mut guard) => guard.next_control(session, Instant::now()),
-                                Err(_) => None,
-                            };
-                            let Some(control) = control else { break; };
-                            let result = Self::send_key_cache_control(
-                                &transport, &signing_key, &egress_limiter, &stage_stats,
-                                session, control.clone(),
-                            ).await;
-                            if let Ok(mut guard) = cache.lock() {
-                                guard.control_result(session, &control, result.is_ok());
-                            }
-                            if let Err(error) = result {
-                                debug!(peer = %session.peer, %error, "key-cache control send failed");
-                                break;
-                            }
-                        }
+                    if !Self::flush_key_cache_controls(
+                        &cache,
+                        &transport,
+                        &signing_key,
+                        &egress_limiter,
+                        &stage_stats,
+                        Instant::now,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             });
@@ -8723,6 +8707,55 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 tasks.push(task);
             }
         }
+    }
+
+    /// Send every key-cache control frame that is due on a live session. One
+    /// pass of the control flusher; `clock` is injected so tests can drive the
+    /// retry backoff. Returns `false` if the key cache is poisoned.
+    async fn flush_key_cache_controls(
+        cache: &std::sync::Mutex<key_cache::KeyCache>,
+        transport: &Arc<PolicyTransport<T>>,
+        signing_key: &Arc<saorsa_gossip_identity::MlDsaKeyPair>,
+        egress_limiter: &Arc<egress::LeafEgressLimiter>,
+        stage_stats: &Arc<PubSubStageStats>,
+        clock: impl Fn() -> Instant,
+    ) -> bool {
+        let sessions = match cache.lock() {
+            Ok(guard) => guard.sessions(),
+            Err(_) => return false,
+        };
+        for session in sessions {
+            if transport.authenticated_session(session.peer) != Some(session) {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.forget_stale(session);
+                }
+                continue;
+            }
+            loop {
+                let control = match cache.lock() {
+                    Ok(mut guard) => guard.next_control(session, clock()),
+                    Err(_) => None,
+                };
+                let Some(control) = control else { break };
+                let result = Self::send_key_cache_control(
+                    transport,
+                    signing_key,
+                    egress_limiter,
+                    stage_stats,
+                    session,
+                    control.clone(),
+                )
+                .await;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.control_result(session, &control, result.is_ok());
+                }
+                if let Err(error) = result {
+                    debug!(peer = %session.peer, %error, "key-cache control send failed");
+                    break;
+                }
+            }
+        }
+        true
     }
 
     async fn send_key_cache_control(

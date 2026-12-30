@@ -834,18 +834,9 @@ impl KeyCache {
     pub(crate) fn received_hello(&mut self, session: AuthenticatedSession) {
         if let Some(state) = self.sessions.get_mut(&session.peer) {
             if state.generation == session.generation {
-                // Only a retry-aware peer repeats Hello: it is missing our
-                // Hello or our Capabilities. Re-advertise, within the retry
-                // budget, in case both sides' Capabilities were lost.
-                if state.hello_received
-                    && state.caps_sent
-                    && !state.caps_received
-                    && !state.caps_pending
-                    && state.caps_retries < MAX_HANDSHAKE_RETRIES
-                {
-                    state.caps_sent = false;
-                    state.caps_retries = state.caps_retries.saturating_add(1);
-                }
+                // A repeated Hello means the peer may be missing our Hello or
+                // our Capabilities. It is not evidence that the peer speaks
+                // Capabilities, so it must not trigger a second probe.
                 state.hello_received = true;
             }
         }
@@ -1207,8 +1198,9 @@ impl KeyCache {
         {
             // Until the peer has sent Capabilities it may be a genuine legacy
             // peer, which must see at most one Capabilities probe per session.
-            // Retry Hello instead: that unblocks a v0.7.13 peer which lost our
-            // first Hello, and prompts a retry-aware peer to re-advertise.
+            // Retry Hello instead: that unblocks a peer which lost our first
+            // Hello. If both sides' Capabilities were lost, the session stays
+            // on signed v3 frames until its next generation.
             let probe_hello = !state.caps_received;
             let retries = if probe_hello {
                 state.hello_retries

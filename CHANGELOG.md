@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.14] - 2026-12-30
+
+No wire-format changes versus `0.7.13`. Adds a non-breaking, defaulted `#[doc(hidden)] GossipTransport::peer_rtt` hook (returns `None` by default; implemented on `UdpTransportAdapter` and forwarded by `Arc<T>` and `PolicyTransport<T>`). Keeps `ant-quic = "~0.37.3"`.
+
+### Fixed
+
+- **SWIM direct-path probe pacing** (XX-316 P1 #9, #174): after an unanswered direct SWIM `Ping`, direct pings to that peer back off (4 s, 8 s, capped at 16 s) so QUIC standby-relay failover PTO timers can complete, while failure detection stays at 1 s via `PingReq` through healthy helpers. Indirect helper selection skips peers whose own direct path has an unanswered probe past the ACK timeout, preventing multiple dead direct paths from resetting each other's PTO timers. Backoff clears on a direct `Ack` or a new transport `authenticated_session`, and a timed-out indirect probe triggers one bounded direct recheck per periodic probe.
+- **RTT-aware PlumTree GRAFT timers** (XX-316 P1 #7, #173): replaces the fixed 80 ms primary and 120 ms fallback Wave 2 `GRAFT` delays with per-peer RTT-aware timers backed by live transport SRTT (`GossipTransport::peer_rtt`, wired to QUIC `connection.rtt()` in `UdpTransportAdapter`). Primary delay is `clamp(1.5 * SRTT + 20 ms, 80 ms, 1 s)` (250 ms default when SRTT is unknown, immune to fast local enqueue durations); fallback waits `max(primary_delay(target), 120 ms)` once a send completes, falling back on the next 20 ms tick if a send fails (`None`, `NotConnected`, `Deferred`, `TimedOut`). Faster advertisers preempt pending primary timers and are tried fastest-first, and bounded per-peer RTT state (4,096-peer sparse LRU, 60 s staleness TTL) clears SRTT on disconnect while retaining send-duration history for `adaptive_timeout`.
+
 ## [0.7.13] - 2026-12-30
 
 No wire-format, API or default changes versus `0.7.12`.

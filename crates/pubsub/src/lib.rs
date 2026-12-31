@@ -16651,10 +16651,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             let mut v3_ids = Vec::new();
                             let mut non_v3_batch = Vec::with_capacity(batch.len());
                             for &id in &batch {
-                                let is_v3 =
-                                    state.message_cache.lru.peek(&id).is_some_and(|cached| {
-                                        cached.message.header.version == 3
-                                    });
+                                let is_v3 = state
+                                    .message_cache
+                                    .lru
+                                    .peek(&id)
+                                    .is_some_and(|cached| cached.message.header.version == 3);
                                 if is_v3 {
                                     v3_ids.push(id);
                                 } else {

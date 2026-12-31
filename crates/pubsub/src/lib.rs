@@ -15617,11 +15617,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let mut ids = state.cached_message_ids();
             if !peer_supports_v3 {
                 ids.retain(|id| {
-                    !state
+                    state
                         .message_cache
                         .lru
                         .peek(id)
-                        .is_some_and(|cached| cached.message.header.version == 3)
+                        .is_none_or(|cached| cached.message.header.version != 3)
                 });
             }
             if registered {
@@ -16114,7 +16114,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let has_grafts = graft_timers_pending.load(Ordering::Acquire) > 0;
         let has_crit = critical_ihave_pending.load(Ordering::Acquire);
         if !include_normal_bulk {
-            if !has_grafts && !(has_wave2 && has_crit) {
+            if !(has_grafts || has_wave2 && has_crit) {
                 return PreparedWave2Work::default();
             }
         } else if !has_grafts && !has_wave2 {
@@ -19032,11 +19032,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     .into_iter()
                     .filter(|id| {
                         peer_supports_v3
-                            || !state
+                            || state
                                 .message_cache
                                 .lru
                                 .peek(id)
-                                .is_some_and(|cached| cached.message.header.version == 3)
+                                .is_none_or(|cached| cached.message.header.version != 3)
                     })
                     .collect();
                 if registered {

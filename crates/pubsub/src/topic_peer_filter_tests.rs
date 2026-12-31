@@ -685,7 +685,6 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
             .entry(topic)
             .or_insert_with(|| pubsub.new_topic_state());
 
-        // 1. eager_peers & 2. lazy_peers (make eager full at ceiling so admitted_lazy stays lazy until eviction).
         state.eager_peers.insert(admitted_eager);
         state.eager_peers.insert(refused);
         state.lazy_peers.insert(admitted_lazy);
@@ -693,13 +692,11 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
         state.legacy_ihave_owed.insert(refused_2);
         state.legacy_ihave_owed.insert(admitted_lazy);
 
-        // 3. preferred_eager_peers (exceeds default ceiling only if we set configured_max_eager_degree small).
         state.configured_max_eager_degree = 1;
         state.preferred_eager_peers = vec![admitted_eager, refused];
         state.refresh_preferred_eager_ceiling();
         assert_eq!(state.max_eager_degree, 2);
 
-        // 4. late_local_offers
         state.late_local_offers.insert(
             refused,
             LateLocalOffer {
@@ -719,7 +716,6 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
             },
         );
 
-        // 5. outstanding_iwants
         state.outstanding_iwants.insert(
             msg_a,
             OutstandingIwant {
@@ -741,7 +737,6 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
             },
         );
 
-        // 6. deferred_iwants
         state.deferred_iwants.push(DeferredIwant {
             peer: refused,
             msg_ids: vec![msg_a],
@@ -753,7 +748,6 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
             requested_at: now,
         });
 
-        // 7. deferred_eager_replies
         state
             .deferred_eager_replies
             .push(DeferredEagerReply::new(refused, msg_a, now));
@@ -761,18 +755,14 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
             .deferred_eager_replies
             .push(DeferredEagerReply::new(admitted_eager, msg_b, now));
 
-        // 8. eager_reply_claims
         state.insert_eager_reply_claim(refused, msg_a, now);
         state.insert_eager_reply_claim(admitted_eager, msg_b, now);
 
-        // 9. stranded_ihave[].targets
         state.queue_stranded_ihave(msg_a, &[refused, admitted_eager]);
 
-        // 10. lazy_withheld[].targets
         state.queue_lazy_withheld(msg_a, &[refused, admitted_eager], false);
         state.queue_lazy_withheld(msg_b, &[refused], false);
 
-        // 11. pending_graft_timers:
         // msg_a: current = refused, fallbacks = [refused_2, admitted_fallback] -> promote admitted_fallback
         state.pending_graft_timers.insert(
             msg_a,
@@ -822,7 +812,7 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
             .wave2_graft_timers_pending
             .store(3, Ordering::Release);
 
-        // 12. last_wire_prune_sent must be preserved across eviction.
+        // Must be preserved across eviction so rate limiting survives reconnect/eviction.
         state.last_wire_prune_sent.insert(refused, now);
 
         // Adjust configured_max_eager_degree to 2 so degree maintenance promotes admitted_lazy
@@ -891,9 +881,7 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
         assert_eq!(timer_c.fallback_peers[0].0, admitted_fallback);
         assert_eq!(pubsub.wave2_graft_timers_pending.load(Ordering::Acquire), 2);
 
-        // last_wire_prune_sent retained.
         assert!(state.last_wire_prune_sent.contains_key(&refused));
-        // Eviction-only: newly_admitted was not inserted.
         assert!(!state.eager_peers.contains(&newly_admitted));
         assert!(!state.lazy_peers.contains(&newly_admitted));
     }
@@ -1153,6 +1141,7 @@ async fn blocked_send_returns_filtered_and_does_not_poison_peer_cooling() {
         PeerSendRequest {
             reservation: None,
             topic,
+            extra_topics: Vec::new(),
             peer: refused,
             stream_type: GossipStreamType::PubSub,
             bytes: Bytes::from_static(b"blocked"),
@@ -1285,4 +1274,991 @@ async fn anti_entropy_picks_only_admitted_peers() {
     assert_eq!(transport.send_count_to(admitted), admitted_before);
     assert_eq!(transport.send_count_to(refused_1), 0);
     assert_eq!(transport.send_count_to(refused_2), 0);
+}
+
+fn arm_expired_cooling(state: &mut TopicState, peer: PeerId, now: Instant) {
+    let past = now - Duration::from_secs(1);
+    let mut cooling = PeerCoolingState::new(past);
+    cooling.suppressed_until = Some(past);
+    cooling.cooldown = Duration::from_secs(5);
+    cooling.recovery_probe_in_flight = false;
+    cooling.recovery_probe_id = None;
+    state.peer_cooling.insert(peer, cooling);
+}
+
+#[tokio::test]
+async fn filtered_send_releases_recovery_probe_without_cooling_across_all_send_paths() {
+    let now = test_now();
+    let local_key = test_signing_key();
+    let local = local_key.peer_id();
+    let peer = test_peer_id(11);
+    let transport = RecordingTransport::new(local);
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(local, Arc::clone(&transport), local_key, false);
+    let topic = TopicId::new([0xb1; 32]);
+    pubsub.set_topic_peers(topic, vec![peer]).await;
+
+    // 1. Bounded send path: admit pre-claim check (call 0), refuse choke point (call 1), then readmit.
+    {
+        let mut guard = pubsub.topics.write_topic(&topic).await;
+        arm_expired_cooling(guard.get_mut(&topic).expect("topic"), peer, now);
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    pubsub.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        if *t == topic && *p == peer {
+            calls_ref.fetch_add(1, Ordering::AcqRel) != 1
+        } else {
+            true
+        }
+    })));
+    let outcome = pubsub
+        .send_to_peer_bounded_outcome(
+            topic,
+            peer,
+            GossipStreamType::PubSub,
+            Bytes::from_static(b"bounded-probe"),
+            "EAGER",
+            false,
+        )
+        .await
+        .expect("bounded filtered");
+    assert_eq!(outcome, PeerSendOutcome::Filtered);
+    assert_eq!(transport.send_count_to(peer), 0);
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&peer)
+            .expect("cooling preserved without re-suppression");
+        assert!(
+            !cooling.recovery_probe_in_flight,
+            "Filtered bounded send must abandon recovery probe"
+        );
+        assert!(cooling.recovery_probe_id.is_none());
+        assert!(cooling.suppressed_until.is_some_and(|t| t <= now));
+    }
+    // Readmitted send immediately claims a fresh probe, sends, and clears cooling.
+    let next = pubsub
+        .send_to_peer_bounded_outcome(
+            topic,
+            peer,
+            GossipStreamType::PubSub,
+            Bytes::from_static(b"bounded-readmitted"),
+            "EAGER",
+            false,
+        )
+        .await
+        .expect("readmitted bounded send");
+    assert!(matches!(next, PeerSendOutcome::Sent { .. }));
+    assert_eq!(transport.send_count_to(peer), 1);
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let next_cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&peer)
+            .expect("cooling state retained");
+        assert!(next_cooling.suppressed_until.is_none());
+        assert!(!next_cooling.recovery_probe_in_flight);
+        assert!(next_cooling.recovery_probe_id.is_none());
+    }
+
+    // 2. Fanout (`SendTaskSet::collect_results`) path: admit pre-claim (call 0), refuse choke point (call 1).
+    {
+        let mut guard = pubsub.topics.write_topic(&topic).await;
+        arm_expired_cooling(guard.get_mut(&topic).expect("topic"), peer, now);
+    }
+    let fanout_calls = Arc::new(AtomicUsize::new(0));
+    let fanout_ref = Arc::clone(&fanout_calls);
+    pubsub.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        if *t == topic && *p == peer {
+            fanout_ref.fetch_add(1, Ordering::AcqRel) != 1
+        } else {
+            true
+        }
+    })));
+    let (_, counts, _) = pubsub
+        .parallel_send_to_peers(
+            topic,
+            vec![peer],
+            GossipStreamType::PubSub,
+            Bytes::from_static(b"fanout-probe"),
+            "EAGER",
+            false,
+        )
+        .await;
+    assert_eq!(counts.attempted, 1);
+    assert_eq!(counts.succeeded, 0);
+    assert_eq!(transport.send_count_to(peer), 1);
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&peer)
+            .expect("cooling preserved");
+        assert!(
+            !cooling.recovery_probe_in_flight,
+            "Filtered fanout send must abandon recovery probe"
+        );
+        assert!(cooling.suppressed_until.is_some_and(|t| t <= now));
+    }
+    let (_, next_counts, _) = pubsub
+        .parallel_send_to_peers(
+            topic,
+            vec![peer],
+            GossipStreamType::PubSub,
+            Bytes::from_static(b"fanout-readmitted"),
+            "EAGER",
+            false,
+        )
+        .await;
+    assert_eq!(next_counts.attempted, 1);
+    assert_eq!(next_counts.succeeded, 1);
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let next_cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&peer)
+            .expect("cooling state retained");
+        assert!(next_cooling.suppressed_until.is_none());
+        assert!(!next_cooling.recovery_probe_in_flight);
+        assert!(next_cooling.recovery_probe_id.is_none());
+    }
+
+    // 3. Anti-entropy path: admit peer selection (call 0), refuse choke point (call 1).
+    pubsub
+        .publish_local(topic, Bytes::from_static(b"ae-probe-payload"))
+        .await
+        .expect("publish");
+    {
+        let mut guard = pubsub.topics.write_topic(&topic).await;
+        let state = guard.get_mut(&topic).expect("topic");
+        state.eager_peers.insert(peer);
+        arm_expired_cooling(state, peer, now);
+    }
+    let ae_calls = Arc::new(AtomicUsize::new(0));
+    let ae_ref = Arc::clone(&ae_calls);
+    pubsub.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        if *t == topic && *p == peer {
+            ae_ref.fetch_add(1, Ordering::AcqRel) != 1
+        } else {
+            true
+        }
+    })));
+    let ae_before = transport
+        .sent_frames_of_kind_to(peer, MessageKind::AntiEntropy)
+        .len();
+    pubsub
+        .trigger_anti_entropy(topic)
+        .await
+        .expect("trigger_anti_entropy filtered");
+    assert_eq!(
+        transport
+            .sent_frames_of_kind_to(peer, MessageKind::AntiEntropy)
+            .len(),
+        ae_before
+    );
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&peer)
+            .expect("cooling preserved");
+        assert!(
+            !cooling.recovery_probe_in_flight,
+            "Filtered anti-entropy send must abandon recovery probe"
+        );
+        assert!(cooling.suppressed_until.is_some_and(|t| t <= now));
+    }
+    pubsub
+        .trigger_anti_entropy(topic)
+        .await
+        .expect("trigger_anti_entropy readmitted");
+    assert_eq!(
+        transport
+            .sent_frames_of_kind_to(peer, MessageKind::AntiEntropy)
+            .len(),
+        ae_before + 1
+    );
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let next_cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&peer)
+            .expect("cooling state retained");
+        assert!(next_cooling.suppressed_until.is_none());
+        assert!(!next_cooling.recovery_probe_in_flight);
+        assert!(next_cooling.recovery_probe_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn reapply_releases_probe_held_by_removed_eager_reply_claim_and_clears_reply_window() {
+    let now = test_now();
+    let local_key = test_signing_key();
+    let local = local_key.peer_id();
+    let refused = test_peer_id(12);
+    let admitted_lazy = test_peer_id(13);
+    let reply_window_only = test_peer_id(14);
+    let transport = RecordingTransport::new(local);
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(local, Arc::clone(&transport), local_key, false);
+
+    let topic = TopicId::new([0xb2; 32]);
+    let msg_id = [0xc1; 32];
+    let graft_msg_id = [0xc2; 32];
+    let cold_msg_id = [0xc3; 32];
+    pubsub
+        .publish_local(topic, Bytes::from_static(b"cold-relay-body"))
+        .await
+        .expect("publish");
+
+    let stale_completion = {
+        let mut guard = pubsub.topics.write_topic(&topic).await;
+        let state = guard.get_mut(&topic).expect("topic");
+        state.configured_max_eager_degree = 1;
+        state.refresh_preferred_eager_ceiling();
+        state.eager_peers.insert(refused);
+        state.lazy_peers.insert(admitted_lazy);
+
+        // Attach a live recovery probe to an eager reply claim for `refused`.
+        arm_expired_cooling(state, refused, now);
+        let (attempt, _) = state
+            .claim_send_attempt_at_for(refused, now, false)
+            .expect("claim recovery probe");
+        assert_eq!(attempt.kind, SendAttemptKind::RecoveryProbe);
+        assert!(state.peer_cooling[&refused].recovery_probe_in_flight);
+        let token = state.insert_eager_reply_claim(refused, msg_id, now);
+        state.attach_probe_to_eager_reply_claim(refused, msg_id, token, &attempt);
+
+        // Also seed a cold-relay withheld entry so newly promoted `admitted_lazy` gets offered it.
+        state.pending_ihave.push_back(cold_msg_id);
+        let mut cold_header = MessageHeader::new(topic, MessageKind::Eager, 1);
+        cold_header.msg_id = cold_msg_id;
+        state.message_cache.insert_at(
+            cold_msg_id,
+            CachedMessage {
+                header: cold_header,
+                payload: Bytes::from_static(b"cold"),
+                origin_auth: None,
+                local_origin: false,
+                single_sig_only: false,
+                inner_proof: None,
+                dropped: false,
+            },
+            now,
+        );
+        state.queue_lazy_withheld(cold_msg_id, &[], true);
+
+        // Seed a pending graft timer whose reply_window points at `reply_window_only`.
+        state.pending_graft_timers.insert(
+            graft_msg_id,
+            PendingGraftTimer {
+                deadline: now + Duration::from_secs(1),
+                current_peer: admitted_lazy,
+                current_delay: Duration::from_millis(200),
+                fallback_peers: VecDeque::new(),
+                attempted_primary: true,
+                retry_count: 0,
+                reply_window: Some(GraftReplyWindow {
+                    peer: reply_window_only,
+                    fired_at: now,
+                    reply_deadline: now + Duration::from_secs(1),
+                }),
+            },
+        );
+        pubsub
+            .wave2_graft_timers_pending
+            .store(1, Ordering::Release);
+
+        EagerReplyCompletion {
+            peer: refused,
+            msg_id,
+            token,
+            own_custody: None,
+        }
+    };
+
+    pubsub.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == topic && (*p == refused || *p == reply_window_only))
+    })));
+    let evicted = pubsub.reapply_topic_peer_filter(topic).await;
+    assert_eq!(evicted, 2);
+
+    // A stale completion arriving after reapply must be ignored.
+    complete_eager_reply(
+        &pubsub.topics,
+        &pubsub.stage_stats,
+        &pubsub.send_path_context(),
+        topic,
+        stale_completion,
+        EagerReplyOutcome::Failed,
+        SendAttemptResults::default(),
+    )
+    .await;
+
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let state = guard.get(&topic).expect("topic");
+        assert!(!state.eager_reply_claims.contains_key(&(refused, msg_id)));
+        let cooling = state.peer_cooling.get(&refused).expect("cooling kept");
+        assert!(
+            !cooling.recovery_probe_in_flight,
+            "reapply must abandon probe owned by removed eager_reply_claim"
+        );
+        assert!(cooling.recovery_probe_id.is_none());
+
+        // Promoted eager peer received pending cold-relay offer.
+        assert!(state.eager_peers.contains(&admitted_lazy));
+        assert!(state
+            .lazy_withheld
+            .iter()
+            .any(|e| e.msg_id == cold_msg_id && e.targets.contains(&admitted_lazy)));
+
+        // Refused reply_window cleared and deadline pulled in to fire promptly.
+        let timer = state.pending_graft_timers.get(&graft_msg_id).expect("kept");
+        assert!(timer.reply_window.is_none());
+        assert!(timer.deadline <= now + Duration::from_secs(1));
+    }
+
+    // Readmit `refused`: next send claims a fresh probe and delivers.
+    pubsub.set_topic_peer_filter(None);
+    let outcome = pubsub
+        .send_to_peer_bounded_outcome(
+            topic,
+            refused,
+            GossipStreamType::PubSub,
+            Bytes::from_static(b"after-readmit"),
+            "EAGER",
+            false,
+        )
+        .await
+        .expect("readmitted send");
+    assert!(matches!(outcome, PeerSendOutcome::Sent { .. }));
+    {
+        let guard = pubsub.topics.read_topic(&topic).await;
+        let next_cooling = guard
+            .get(&topic)
+            .expect("topic")
+            .peer_cooling
+            .get(&refused)
+            .expect("cooling state retained");
+        assert!(next_cooling.suppressed_until.is_none());
+        assert!(!next_cooling.recovery_probe_in_flight);
+        assert!(next_cooling.recovery_probe_id.is_none());
+    }
+}
+
+#[tokio::test]
+async fn wire_prune_sent_keeps_is_ok_semantics_while_peer_filter_prune_sent_requires_sent() {
+    let now = test_now();
+    let recv_key = test_signing_key();
+    let sender_key = test_signing_key();
+    let recv_tr = RecordingTransport::new(recv_key.peer_id());
+    let sender_tr = RecordingTransport::new(sender_key.peer_id());
+
+    let recv = PlumtreePubSub::new_with_task_control(
+        recv_key.peer_id(),
+        Arc::clone(&recv_tr),
+        recv_key,
+        false,
+    );
+    let sender = PlumtreePubSub::new_with_task_control(
+        sender_key.peer_id(),
+        Arc::clone(&sender_tr),
+        sender_key.clone(),
+        false,
+    );
+    negotiate_wave2_pair(&recv, &recv_tr, &sender, &sender_tr, 1, now).await;
+
+    let topic = TopicId::new([0xb3; 32]);
+    let sender_id = sender.peer_id;
+
+    // With no filter installed, a NotConnected PRUNE still increments `wire_prune_sent`
+    // (preserving pre-PR `is_ok()` semantics) while returning `false` for strict `Sent`.
+    recv_tr.fail_next_sends_to(sender_id, 1);
+    let strict_sent = recv.send_wire_prune_if_capable(topic, sender_id).await;
+    assert!(!strict_sent);
+    assert_eq!(recv.wave2_stats().wire_prune_sent, 1);
+    assert_eq!(recv.wave2_stats().peer_filter_prune_sent, 0);
+
+    // With a filter installed, a NotConnected refused-EAGER PRUNE must NOT increment `peer_filter_prune_sent`.
+    recv.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == topic && *p == sender_id)
+    })));
+    recv_tr.fail_next_sends_to(sender_id, 1);
+    let session = saorsa_gossip_transport::AuthenticatedSession {
+        peer: sender_id,
+        generation: 1,
+    };
+    let eager = key_cache_eager(&sender_key, topic, 1, b"not-connected-prune");
+    let wire: Bytes = postcard::to_stdvec(&eager).expect("wire").into();
+    recv.handle_authenticated_message(session, wire)
+        .await
+        .expect("drop");
+    assert_eq!(recv.wave2_stats().wire_prune_sent, 2);
+    assert_eq!(recv.wave2_stats().peer_filter_prune_sent, 0);
+}
+
+#[tokio::test]
+async fn pre_key_cache_filter_covers_v3_full_raw_short_sig_single_sig_and_inbound_precedence() {
+    let now = test_now();
+    let recv_key = test_signing_key();
+    let sender_key = test_signing_key();
+    let unknown_author_key = test_signing_key();
+    let recv_tr = RecordingTransport::new(recv_key.peer_id());
+    let sender_tr = RecordingTransport::new(sender_key.peer_id());
+
+    let recv = PlumtreePubSub::new_with_task_control(
+        recv_key.peer_id(),
+        Arc::clone(&recv_tr),
+        recv_key,
+        false,
+    );
+    let sender = PlumtreePubSub::new_with_task_control(
+        sender_key.peer_id(),
+        Arc::clone(&sender_tr),
+        sender_key.clone(),
+        false,
+    );
+    negotiate_wave2_pair(&recv, &recv_tr, &sender, &sender_tr, 1, now).await;
+
+    let topic = TopicId::new([0xb4; 32]);
+    let sender_id = sender.peer_id;
+    let session = saorsa_gossip_transport::AuthenticatedSession {
+        peer: sender_id,
+        generation: 1,
+    };
+
+    // Install BOTH filters rejecting this topic/peer to confirm peer-filter precedence.
+    recv.set_inbound_topic_filter(Some(Arc::new(move |t| *t != topic)));
+    recv.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == topic && *p == sender_id)
+    })));
+
+    // 1. v3 Full frame from unknown author: dropped before key_cache::decode / full_in_frames.
+    let unknown_eager = key_cache_eager(&unknown_author_key, topic, 1, b"v3-full-unknown");
+    let v3_full = key_cache::encode(&unknown_eager, false).expect("encode full");
+    let full_before = recv.key_cache_stats().full_in_frames;
+    let full_bytes_before = recv.key_cache_stats().full_in_bytes;
+    let unknown_peer_id = unknown_author_key.peer_id();
+    recv.handle_authenticated_message(session, v3_full)
+        .await
+        .expect("drop v3 full");
+    assert_eq!(recv.key_cache_stats().full_in_frames, full_before);
+    assert_eq!(recv.key_cache_stats().full_in_bytes, full_bytes_before);
+    assert!(recv
+        .key_cache
+        .lock()
+        .expect("key_cache")
+        .lookup(unknown_peer_id)
+        .is_none());
+    assert_eq!(recv.wave2_stats().peer_filter_inbound_dropped, 1);
+    assert_eq!(recv.wave2_stats().peer_filter_prune_sent, 1);
+    assert!(!recv.topics.read_topic(&topic).await.contains_key(&topic));
+
+    // 2. Raw postcard frame with non-standard (empty) signature/key lengths:
+    // fails `key_cache::inspect_header`, must still drop via fallback header parse before `full_in_frames`.
+    let raw_short = GossipMessage {
+        header: MessageHeader::new(topic, MessageKind::IHave, 1),
+        payload: Some(Bytes::from_static(b"short-sig")),
+        signature: Vec::new(),
+        public_key: Vec::new(),
+    };
+    let raw_short_wire: Bytes = postcard::to_stdvec(&raw_short).expect("raw").into();
+    recv.handle_authenticated_message(session, raw_short_wire)
+        .await
+        .expect("drop raw short");
+    assert_eq!(recv.key_cache_stats().full_in_frames, full_before);
+    assert_eq!(recv.wave2_stats().peer_filter_inbound_dropped, 2);
+
+    // 3. Unsigned control batch op where both `topic_peer_filter` and `inbound_topic_filter` refuse:
+    // `topic_peer_filter` runs first and increments `peer_filter_inbound_dropped`.
+    let batch_wire = control_batch::encode_control_batch(vec![
+        control_batch::HopControlOp::Prune { topic },
+        control_batch::HopControlOp::Graft {
+            topic,
+            msg_id: None,
+        },
+    ])
+    .expect("batch");
+    recv.handle_authenticated_message(session, batch_wire)
+        .await
+        .expect("drop batch");
+    assert_eq!(recv.wave2_stats().peer_filter_inbound_dropped, 4);
+
+    // 4. Single-signature frame from refused peer: dropped before single_sig.record_refused or TopicState.
+    let ss_wire = single_sig::encode(&topic, b"single-sig-secret").expect("single sig");
+    let ss_refused_before = recv.transport.single_sig.snapshot().frames_refused;
+    recv.handle_authenticated_message(session, ss_wire)
+        .await
+        .expect("drop single sig");
+    assert_eq!(
+        recv.transport.single_sig.snapshot().frames_refused,
+        ss_refused_before
+    );
+    assert_eq!(recv.wave2_stats().peer_filter_inbound_dropped, 5);
+    assert!(!recv.topics.read_topic(&topic).await.contains_key(&topic));
+}
+
+#[tokio::test]
+async fn all_refused_legacy_and_wave2_flushes_do_not_sign_or_loop() {
+    let now = test_now();
+    let local_key = test_signing_key();
+    let wave2_admitted_key = test_signing_key();
+    let wave2_refused_key = test_signing_key();
+    let legacy_refused = test_peer_id(21);
+
+    let local_tr = RecordingTransport::new(local_key.peer_id());
+    let w2_ok_tr = RecordingTransport::new(wave2_admitted_key.peer_id());
+    let w2_no_tr = RecordingTransport::new(wave2_refused_key.peer_id());
+
+    let local = PlumtreePubSub::new_with_task_control(
+        local_key.peer_id(),
+        Arc::clone(&local_tr),
+        local_key,
+        false,
+    );
+    let w2_ok = PlumtreePubSub::new_with_task_control(
+        wave2_admitted_key.peer_id(),
+        Arc::clone(&w2_ok_tr),
+        wave2_admitted_key,
+        false,
+    );
+    let w2_no = PlumtreePubSub::new_with_task_control(
+        wave2_refused_key.peer_id(),
+        Arc::clone(&w2_no_tr),
+        wave2_refused_key,
+        false,
+    );
+    negotiate_wave2_pair(&local, &local_tr, &w2_ok, &w2_ok_tr, 1, now).await;
+    negotiate_wave2_pair(&local, &local_tr, &w2_no, &w2_no_tr, 1, now).await;
+
+    let legacy_topic = TopicId::new([0xb5; 32]);
+    let wave2_topic = TopicId::new([0xb6; 32]);
+    let w2_no_id = w2_no.peer_id;
+    let w2_ok_id = w2_ok.peer_id;
+
+    // 1. Legacy topic with ONLY a refused lazy peer + refused late_local_offer + refused deferred_iwant.
+    local
+        .publish_local(legacy_topic, Bytes::from_static(b"legacy-refused"))
+        .await
+        .expect("publish legacy");
+    {
+        let mut guard = local.topics.write_topic(&legacy_topic).await;
+        let state = guard.get_mut(&legacy_topic).expect("legacy");
+        state.lazy_peers.insert(legacy_refused);
+        state.late_local_offers.insert(
+            legacy_refused,
+            LateLocalOffer {
+                cutoff: now,
+                cursor: None,
+                failures: 0,
+                next_attempt: None,
+            },
+        );
+        state.outstanding_iwants.insert(
+            [0xd1; 32],
+            OutstandingIwant {
+                peer: legacy_refused,
+                requested_at: now,
+                retry_pending: true,
+                failures: 0,
+                retry_not_before: None,
+            },
+        );
+        state.deferred_iwants.push(DeferredIwant {
+            peer: legacy_refused,
+            msg_ids: vec![[0xd1; 32]],
+            requested_at: now,
+        });
+    }
+    local.set_topic_peer_filter(Some(Arc::new(move |_, p| {
+        *p != legacy_refused && *p != w2_no_id
+    })));
+
+    let send_path = local.send_path_context();
+    let mut late_rotation = LateOfferRotation::default();
+    let frames_before = local_tr.sent_frames().len();
+    let outbound_before = local.stage_stats().outbound_by_topic;
+
+    PlumtreePubSub::flush_ihave_batches(
+        &local.topics,
+        &local.transport,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &send_path,
+            egress_limiter: &local.egress_limiter,
+            late_rotation: &mut late_rotation,
+        },
+    )
+    .await;
+
+    assert_eq!(local_tr.sent_frames().len(), frames_before);
+    assert_eq!(
+        local.stage_stats().outbound_by_topic.len(),
+        outbound_before.len()
+    );
+    let blocked_after_first = local.wave2_stats().peer_filter_outbound_blocked;
+    assert_eq!(blocked_after_first, 3);
+    {
+        let guard = local.topics.read_topic(&legacy_topic).await;
+        let state = guard.get(&legacy_topic).expect("legacy");
+        assert!(state.pending_ihave.is_empty());
+        assert!(state.late_local_offers.is_empty());
+        assert!(state.deferred_iwants.is_empty());
+    }
+
+    // Second legacy flush must NOT replan or re-increment `peer_filter_outbound_blocked`.
+    PlumtreePubSub::flush_ihave_batches(
+        &local.topics,
+        &local.transport,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &send_path,
+            egress_limiter: &local.egress_limiter,
+            late_rotation: &mut late_rotation,
+        },
+    )
+    .await;
+    assert_eq!(
+        local.wave2_stats().peer_filter_outbound_blocked,
+        blocked_after_first
+    );
+
+    // 2. Wave 2 topic with one admitted and one refused peer (without calling reapply):
+    // admitted peer is served, pending_ihave is consumed, and second tick does not loop.
+    local
+        .publish_local(wave2_topic, Bytes::from_static(b"w2-mixed"))
+        .await
+        .expect("publish w2");
+    {
+        let mut guard = local.topics.write_topic(&wave2_topic).await;
+        let state = guard.get_mut(&wave2_topic).expect("w2");
+        state.lazy_peers.insert(w2_ok_id);
+        state.lazy_peers.insert(w2_no_id);
+    }
+    let w2_ok_before = local_tr.send_count_to(w2_ok_id);
+    let w2_no_before = local_tr.send_count_to(w2_no_id);
+    local.drive_wave2_flush_at(now, true, 1).await;
+    assert_eq!(local_tr.send_count_to(w2_ok_id), w2_ok_before + 1);
+    assert_eq!(local_tr.send_count_to(w2_no_id), w2_no_before);
+    assert!(local
+        .topics
+        .read_topic(&wave2_topic)
+        .await
+        .get(&wave2_topic)
+        .expect("w2")
+        .pending_ihave
+        .is_empty());
+
+    let blocked_after_w2 = local.wave2_stats().peer_filter_outbound_blocked;
+    local.drive_wave2_flush_at(now, true, 2).await;
+    assert_eq!(
+        local.wave2_stats().peer_filter_outbound_blocked,
+        blocked_after_w2
+    );
+}
+
+#[tokio::test]
+async fn poisoned_filter_lock_recovers_and_enforces_filter() {
+    let local_key = test_signing_key();
+    let local = local_key.peer_id();
+    let refused = test_peer_id(25);
+    let transport = RecordingTransport::new(local);
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(local, Arc::clone(&transport), local_key, false);
+
+    let topic = TopicId::new([0xb7; 32]);
+    let slot = Arc::clone(&pubsub.topic_peer_filter);
+    let join = std::thread::spawn(move || {
+        let mut guard = slot.write().expect("lock");
+        *guard = Some(Arc::new(move |t, p| !(*t == topic && *p == refused)));
+        panic!("intentional poison");
+    });
+    assert!(join.join().is_err());
+
+    // Must recover the poisoned lock and keep refusing rather than failing open.
+    assert!(!pubsub.is_topic_peer_admitted(&topic, &refused));
+
+    // Updating the filter also recovers the poisoned lock.
+    pubsub.set_topic_peer_filter(None);
+    assert!(pubsub.is_topic_peer_admitted(&topic, &refused));
+}
+
+#[tokio::test]
+async fn cross_topic_batch_final_send_checks_extra_topics_and_rearms_critical_flag() {
+    let now = test_now();
+    let local_key = test_signing_key();
+    let peer_key = test_signing_key();
+    let local_tr = RecordingTransport::new(local_key.peer_id());
+    let peer_tr = RecordingTransport::new(peer_key.peer_id());
+
+    let local = PlumtreePubSub::new_with_task_control(
+        local_key.peer_id(),
+        Arc::clone(&local_tr),
+        local_key,
+        false,
+    );
+    let peer = PlumtreePubSub::new_with_task_control(
+        peer_key.peer_id(),
+        Arc::clone(&peer_tr),
+        peer_key,
+        false,
+    );
+    negotiate_wave2_pair(&local, &local_tr, &peer, &peer_tr, 1, now).await;
+
+    let crit_topic = TopicId::new([0xb8; 32]);
+    let norm_topic = TopicId::new([0xb9; 32]);
+    let peer_id = peer.peer_id;
+    local
+        .admission
+        .registry()
+        .register(crit_topic, TopicPriority::Critical);
+
+    // 1. Direct choke-point check on `extra_topics`: primary allowed, extra refused -> Filtered.
+    local.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == norm_topic && *p == peer_id)
+    })));
+    let frames_before = local_tr.sent_frames().len();
+    let outcome = PlumtreePubSub::send_to_peer_with_timeout(
+        Arc::clone(&local.transport),
+        Arc::clone(&local.egress_limiter),
+        Arc::clone(&local.stage_stats),
+        Arc::clone(&local.peer_rtt_tracker),
+        Arc::clone(&local.wave2_stats),
+        Arc::clone(&local.topic_peer_filter),
+        PeerSendRequest {
+            reservation: None,
+            topic: crit_topic,
+            extra_topics: vec![norm_topic],
+            peer: peer_id,
+            stream_type: GossipStreamType::PubSub,
+            bytes: Bytes::from_static(b"cross-topic-batch"),
+            op: "IHAVE",
+            send_timeout: None,
+        },
+    )
+    .await
+    .expect("choke point");
+    assert_eq!(outcome, PeerSendOutcome::Filtered);
+    assert_eq!(local_tr.sent_frames().len(), frames_before);
+
+    // 2. Dropping a Critical cross-topic batch in `spawn_wave2_work_into` re-arms `wave2_critical_ihave_pending`.
+    local.set_topic_peer_filter(None);
+    local
+        .publish_local(crit_topic, Bytes::from_static(b"crit-msg"))
+        .await
+        .expect("pub crit");
+    local
+        .publish_local(norm_topic, Bytes::from_static(b"norm-msg"))
+        .await
+        .expect("pub norm");
+    for topic in [crit_topic, norm_topic] {
+        let mut g = local.topics.write_topic(&topic).await;
+        g.get_mut(&topic).expect("state").lazy_peers.insert(peer_id);
+    }
+    let send_path = local.send_path_context();
+    let mut in_flight_normal_peers = HashMap::new();
+    let mut in_flight_normal_tasks = HashMap::new();
+    let work = PlumtreePubSub::prepare_wave2_flush_work(
+        &local.topics,
+        &local.transport,
+        &local.key_cache,
+        &local.stage_stats,
+        &send_path,
+        &local.confirmed_wave2_sessions,
+        &local.wave2_graft_timers_pending,
+        &local.wave2_critical_ihave_pending,
+        &in_flight_normal_peers,
+        WAVE2_FLUSH_MAX_CONCURRENT_SENDS + 32,
+        now,
+        true,
+        1,
+    )
+    .await;
+    assert_eq!(work.batch_tasks.len(), 1);
+    assert!(work.batch_tasks[0].is_critical);
+    assert!(!local.wave2_critical_ihave_pending.load(Ordering::Acquire));
+
+    local.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == norm_topic && *p == peer_id)
+    })));
+    let mut in_flight = tokio::task::JoinSet::new();
+    PlumtreePubSub::spawn_wave2_work_into(
+        &mut in_flight,
+        &mut in_flight_normal_peers,
+        &mut in_flight_normal_tasks,
+        &local.wave2_critical_ihave_pending,
+        &local.transport,
+        &local.key_cache,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.wave2_stats,
+        &local.egress_limiter,
+        &send_path,
+        work,
+    );
+    assert!(in_flight.is_empty());
+    assert!(
+        local.wave2_critical_ihave_pending.load(Ordering::Acquire),
+        "dropping a Critical batch must re-arm wave2_critical_ihave_pending"
+    );
+}
+
+#[tokio::test]
+async fn refused_graft_timers_settle_fallbacks_and_drop_exhausted_timers() {
+    let now = test_now();
+    let local_key = test_signing_key();
+    let local = local_key.peer_id();
+    let refused_1 = test_peer_id(31);
+    let refused_2 = test_peer_id(32);
+    let admitted = test_peer_id(33);
+    let transport = RecordingTransport::new(local);
+    let pubsub =
+        PlumtreePubSub::new_with_task_control(local, Arc::clone(&transport), local_key, false);
+
+    let topic = TopicId::new([0xba; 32]);
+    let msg_with_admitted = [0xe1; 32];
+    let msg_all_refused = [0xe2; 32];
+    let msg_single_refused = [0xe3; 32];
+
+    {
+        let mut guard = pubsub.topics.write_topic(&topic).await;
+        let state = guard
+            .entry(topic)
+            .or_insert_with(|| pubsub.new_topic_state());
+        state.pending_graft_timers.insert(
+            msg_with_admitted,
+            PendingGraftTimer {
+                deadline: now,
+                current_peer: refused_1,
+                current_delay: Duration::from_millis(120),
+                fallback_peers: VecDeque::from([
+                    (refused_2, Duration::from_millis(150)),
+                    (admitted, Duration::from_millis(180)),
+                ]),
+                attempted_primary: false,
+                retry_count: 0,
+                reply_window: None,
+            },
+        );
+        state.pending_graft_timers.insert(
+            msg_all_refused,
+            PendingGraftTimer {
+                deadline: now,
+                current_peer: refused_1,
+                current_delay: Duration::from_millis(120),
+                fallback_peers: VecDeque::from([(refused_2, Duration::from_millis(150))]),
+                attempted_primary: false,
+                retry_count: 0,
+                reply_window: None,
+            },
+        );
+        state.pending_graft_timers.insert(
+            msg_single_refused,
+            PendingGraftTimer {
+                deadline: now,
+                current_peer: refused_1,
+                current_delay: Duration::from_millis(120),
+                fallback_peers: VecDeque::new(),
+                attempted_primary: true,
+                retry_count: 1,
+                reply_window: None,
+            },
+        );
+        pubsub
+            .wave2_graft_timers_pending
+            .store(3, Ordering::Release);
+    }
+
+    pubsub.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == topic && (*p == refused_1 || *p == refused_2))
+    })));
+
+    let send_path = pubsub.send_path_context();
+    let in_flight_normal_peers = HashMap::new();
+    let work = PlumtreePubSub::prepare_wave2_flush_work(
+        &pubsub.topics,
+        &pubsub.transport,
+        &pubsub.key_cache,
+        &pubsub.stage_stats,
+        &send_path,
+        &pubsub.confirmed_wave2_sessions,
+        &pubsub.wave2_graft_timers_pending,
+        &pubsub.wave2_critical_ihave_pending,
+        &in_flight_normal_peers,
+        WAVE2_FLUSH_MAX_CONCURRENT_SENDS + 32,
+        now,
+        true,
+        1,
+    )
+    .await;
+
+    assert!(work.due_grafts.is_empty());
+    assert_eq!(pubsub.wave2_stats().peer_filter_outbound_blocked, 3);
+    assert_eq!(pubsub.wave2_graft_timers_pending.load(Ordering::Acquire), 1);
+
+    let guard = pubsub.topics.read_topic(&topic).await;
+    let state = guard.get(&topic).expect("topic");
+    let timer = state
+        .pending_graft_timers
+        .get(&msg_with_admitted)
+        .expect("admitted fallback retained");
+    assert_eq!(timer.current_peer, admitted);
+    assert!(timer.fallback_peers.is_empty());
+    assert!(timer.reply_window.is_none());
+    assert!(timer.deadline <= now);
+    assert!(!state.pending_graft_timers.contains_key(&msg_all_refused));
+    assert!(!state.pending_graft_timers.contains_key(&msg_single_refused));
+}
+
+#[test]
+fn peer_filter_prune_limiter_bounds_memory_and_cleans_expired_topics_on_rollover() {
+    let now = test_now();
+    let mut limiter = PeerFilterPruneLimiter::default();
+    let peer = test_peer_id(41);
+
+    for idx in 0..MAX_PEER_FILTER_PRUNES_PER_PEER_PER_WINDOW {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+        assert!(limiter.claim(TopicId::new(bytes), peer, now));
+    }
+    // 65th distinct topic in the same window is rejected by per-window cap.
+    assert!(!limiter.claim(TopicId::new([0xff; 32]), peer, now));
+    assert_eq!(
+        limiter.peers[&peer].by_topic.len(),
+        MAX_PEER_FILTER_PRUNE_TOPICS_PER_PEER
+    );
+
+    // After the window expires, rollover purges all expired per-topic stamps.
+    let later = now + DUPLICATE_PRUNE_BACKOFF;
+    assert!(limiter.claim(TopicId::new([0xfe; 32]), peer, later));
+    assert_eq!(limiter.peers[&peer].by_topic.len(), 1);
+
+    // Peer map stays bounded at MAX_PEER_FILTER_PRUNE_PEERS.
+    let topic = TopicId::new([0x01; 32]);
+    for i in 0..(MAX_PEER_FILTER_PRUNE_PEERS + 10) {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&((i as u64) + 1000).to_le_bytes());
+        let p = PeerId::new(id);
+        assert!(limiter.claim(topic, p, later + Duration::from_millis(i as u64)));
+    }
+    assert!(limiter.peers.len() <= MAX_PEER_FILTER_PRUNE_PEERS);
 }

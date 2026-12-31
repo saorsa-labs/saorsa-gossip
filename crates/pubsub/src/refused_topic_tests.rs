@@ -980,3 +980,27 @@ async fn refused_custody_iwant_for_unknown_id_does_not_touch_topic_state() {
     assert!(!state.eager_peers.contains(&s.peer_id));
     assert!(topic_frames_to(&r_tr, s.peer_id, bus, before).is_empty());
 }
+
+#[tokio::test]
+async fn refused_topic_prune_sent_counts_non_sent_ok_outcomes_and_skips_err() {
+    let now = Instant::now();
+    let (s, _s_tr, r, r_tr) = wave2_pair(now).await;
+    let bus = TopicId::new([0xbf; 32]);
+    r.set_refused_topic_filter(Some(Arc::new(move |topic| *topic == bus)));
+
+    r_tr.fail_next_sends_to(s.peer_id, 1);
+    r.handle_authenticated_message(session(s.peer_id), eager_wire(bus, 1))
+        .await
+        .expect("refused eager");
+    let stats = r.wave2_stats();
+    assert_eq!(stats.refused_topic_dropped, 1);
+    assert_eq!(stats.wire_prune_sent, 1);
+    assert_eq!(stats.refused_topic_prune_sent, 1);
+
+    let later = Instant::now() + DUPLICATE_PRUNE_BACKOFF + Duration::from_secs(1);
+    r_tr.fail_next_sends_transiently_to(s.peer_id, 1);
+    r.prune_refused_topic_sender_at(bus, s.peer_id, later).await;
+    let stats = r.wave2_stats();
+    assert_eq!(stats.wire_prune_sent, 1);
+    assert_eq!(stats.refused_topic_prune_sent, 1);
+}

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.16] - 2026-12-31
+
+No wire-format, HTTP or CLI API changes versus `0.7.15`. Adds an additive, opt-in per-topic peer admission Rust API (`TopicPeerFilter`, `PlumtreePubSub::set_topic_peer_filter`, `PlumtreePubSub::reapply_topic_peer_filter`, and four counters on `#[non_exhaustive] Wave2StatsSnapshot`); with no filter installed, behaviour is unchanged. Keeps `ant-quic = "~0.37.3"`.
+
+### Added
+
+- **Per-topic peer admission filter** (#178, x0x #2872): adds `TopicPeerFilter`, `PlumtreePubSub::set_topic_peer_filter`, and `PlumtreePubSub::reapply_topic_peer_filter`, plus four additive `Wave2StatsSnapshot` counters (`peer_filter_inbound_dropped`, `peer_filter_outbound_blocked`, `peer_filter_prune_sent`, `peer_filter_evicted`). When installed, admission is enforced across peer insertion, inbound data and control messages (including pre-key-cache/pre-verify checks and per-op filtering inside unsigned control batches), and every outbound send (including cross-topic batch choke points). A refused peer's `IWANT` receives no reply; a refused `EAGER` gets only a rate-limited Wave 2 wire `PRUNE` (bounded by a dedicated per-peer PRUNE limiter and skipped on registered legacy-compat topics). `reapply_topic_peer_filter` evicts newly refused peers from mesh sets, pending queues, reply claims/probes, and GRAFT timers, and runs degree maintenance to promote replacements. Preserves the `0.7.11` refused-topic guard (`RefusedTopicFilter`) and omits unreleased `main`-only changes.
+
 ## [0.7.15] - 2026-12-31
 
 No wire-format, public API, HTTP or CLI API changes versus `0.7.14`. Keeps `ant-quic = "~0.37.3"`.

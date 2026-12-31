@@ -692,10 +692,10 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
         state.legacy_ihave_owed.insert(refused_2);
         state.legacy_ihave_owed.insert(admitted_lazy);
 
-        state.configured_max_eager_degree = 1;
-        state.preferred_eager_peers = vec![admitted_eager, refused];
+        state.configured_max_eager_degree = 2;
+        state.preferred_eager_peers = vec![admitted_eager, refused, refused_2];
         state.refresh_preferred_eager_ceiling();
-        assert_eq!(state.max_eager_degree, 2);
+        assert_eq!(state.max_eager_degree, 3);
 
         state.late_local_offers.insert(
             refused,
@@ -814,11 +814,6 @@ async fn reapply_evicts_every_queue_keeps_last_wire_prune_sent_and_runs_degree_m
 
         // Must be preserved across eviction so rate limiting survives reconnect/eviction.
         state.last_wire_prune_sent.insert(refused, now);
-
-        // Adjust configured_max_eager_degree to 2 so degree maintenance promotes admitted_lazy
-        // once refused leaves eager_peers.
-        state.configured_max_eager_degree = 2;
-        state.refresh_preferred_eager_ceiling();
     }
 
     pubsub.set_topic_peer_filter(Some(Arc::new(move |t, p| {
@@ -1075,7 +1070,9 @@ async fn legacy_compat_registered_topic_is_filtered_while_key_cache_control_is_e
     };
     let sends_before = local_tr.send_count_to(peer.peer_id);
 
-    // Inbound EAGER on registered topic from refused peer: dropped, NO PRUNE, no TopicState.
+    // Inbound EAGER on registered topic from refused peer: dropped without TopicState;
+    // wire PRUNE is protocol-forbidden on registered legacy-compat topics
+    // (matching `send_wire_prune_if_capable` and signed/batch PRUNE ingress).
     let eager = key_cache_eager(&peer_key, reg_topic, 1, b"reg-eager");
     let eager_wire: Bytes = postcard::to_stdvec(&eager).expect("wire").into();
     local
@@ -1562,11 +1559,13 @@ async fn reapply_releases_probe_held_by_removed_eager_reply_claim_and_clears_rep
         );
         state.queue_lazy_withheld(cold_msg_id, &[], true);
 
-        // Seed a pending graft timer whose reply_window points at `reply_window_only`.
+        // Seed a pending graft timer whose reply_window points at `reply_window_only`
+        // with a far-future deadline so pulling it in is strictly observable.
+        let initial_deadline = now + Duration::from_secs(60);
         state.pending_graft_timers.insert(
             graft_msg_id,
             PendingGraftTimer {
-                deadline: now + Duration::from_secs(1),
+                deadline: initial_deadline,
                 current_peer: admitted_lazy,
                 current_delay: Duration::from_millis(200),
                 fallback_peers: VecDeque::new(),
@@ -1575,7 +1574,7 @@ async fn reapply_releases_probe_held_by_removed_eager_reply_claim_and_clears_rep
                 reply_window: Some(GraftReplyWindow {
                     peer: reply_window_only,
                     fired_at: now,
-                    reply_deadline: now + Duration::from_secs(1),
+                    reply_deadline: initial_deadline,
                 }),
             },
         );
@@ -1595,6 +1594,7 @@ async fn reapply_releases_probe_held_by_removed_eager_reply_claim_and_clears_rep
         !(*t == topic && (*p == refused || *p == reply_window_only))
     })));
     let evicted = pubsub.reapply_topic_peer_filter(topic).await;
+    let after_reapply = test_now();
     assert_eq!(evicted, 2);
 
     // A stale completion arriving after reapply must be ignored.
@@ -1627,10 +1627,15 @@ async fn reapply_releases_probe_held_by_removed_eager_reply_claim_and_clears_rep
             .iter()
             .any(|e| e.msg_id == cold_msg_id && e.targets.contains(&admitted_lazy)));
 
-        // Refused reply_window cleared and deadline pulled in to fire promptly.
+        // Refused reply_window cleared and deadline strictly pulled in from now + 60s.
         let timer = state.pending_graft_timers.get(&graft_msg_id).expect("kept");
         assert!(timer.reply_window.is_none());
-        assert!(timer.deadline <= now + Duration::from_secs(1));
+        let initial_deadline = now + Duration::from_secs(60);
+        assert!(
+            timer.deadline < initial_deadline && timer.deadline <= after_reapply,
+            "expected deadline pulled in from {initial_deadline:?} to <= {after_reapply:?}, got {:?}",
+            timer.deadline
+        );
     }
 
     // Readmit `refused`: next send claims a fresh probe and delivers.
@@ -1921,6 +1926,7 @@ async fn all_refused_legacy_and_wave2_flushes_do_not_sign_or_loop() {
         assert!(state.pending_ihave.is_empty());
         assert!(state.late_local_offers.is_empty());
         assert!(state.deferred_iwants.is_empty());
+        assert!(state.outstanding_iwants.is_empty());
     }
 
     // Second legacy flush must NOT replan or re-increment `peer_filter_outbound_blocked`.
@@ -2261,4 +2267,346 @@ fn peer_filter_prune_limiter_bounds_memory_and_cleans_expired_topics_on_rollover
         assert!(limiter.claim(topic, p, later + Duration::from_millis(i as u64)));
     }
     assert!(limiter.peers.len() <= MAX_PEER_FILTER_PRUNE_PEERS);
+}
+
+#[tokio::test]
+async fn no_filter_registered_topic_enforcing_limiter_keeps_pending_ihave_when_targets_already_advertised(
+) {
+    let local_key = test_signing_key();
+    let local_tr = RecordingTransport::new(local_key.peer_id());
+    let local = PlumtreePubSub::new_with_task_control(
+        local_key.peer_id(),
+        Arc::clone(&local_tr),
+        local_key.clone(),
+        false,
+    );
+    assert!(local.egress_limiter.configure(Some(LeafEgressConfig {
+        soft_bytes_per_second: 1024 * 1024,
+        hard_bytes_per_second: 2 * 1024 * 1024,
+        burst_bytes: 1024 * 1024,
+        max_serialized_frame_bytes: 64 * 1024,
+        policy: BytePolicy::ShedNormal,
+    })));
+    assert!(local.egress_limiter.enforcing());
+
+    let peer_a = test_peer_id(51);
+    let peer_c = test_peer_id(52);
+    let reg_spec = crate::compat::SignedKvTopic::new(
+        "fixture/2872-reg-nofilter",
+        crate::compat::SignedKvFamily::Delta,
+        1,
+        [local_key.peer_id(), peer_a, peer_c],
+    )
+    .expect("reg spec");
+    let reg_topic = reg_spec.topic();
+    local
+        .legacy_migration()
+        .register(reg_spec)
+        .expect("register");
+
+    // Seed a pending IHAVE batch whose sole remaining lazy peer `peer_a` was
+    // already advertised (e.g. a second peer was byte-deferred and then left).
+    let msg_id = [0xf1; 32];
+    {
+        let mut guard = local.topics.write_topic(&reg_topic).await;
+        let state = guard
+            .entry(reg_topic)
+            .or_insert_with(|| local.new_topic_state());
+        state.lazy_peers.insert(peer_a);
+        state.pending_ihave.push_back(msg_id);
+        state.record_ihave_handoff(&[msg_id], peer_a);
+    }
+
+    let send_path = local.send_path_context();
+    let mut late_rotation = LateOfferRotation::default();
+    let frames_before = local_tr.sent_frames().len();
+    PlumtreePubSub::flush_ihave_batches(
+        &local.topics,
+        &local.transport,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &send_path,
+            egress_limiter: &local.egress_limiter,
+            late_rotation: &mut late_rotation,
+        },
+    )
+    .await;
+
+    // With NO filter installed, pre-PR behaviour keeps the batch pending so a
+    // peer joining next still receives the IHAVE.
+    assert_eq!(local_tr.sent_frames().len(), frames_before);
+    {
+        let guard = local.topics.read_topic(&reg_topic).await;
+        let state = guard.get(&reg_topic).expect("reg topic");
+        assert_eq!(state.pending_ihave.len(), 1);
+        assert_eq!(state.pending_ihave[0], msg_id);
+    }
+
+    // A newly joined peer still receives the pending IHAVE and completes the batch.
+    {
+        let mut guard = local.topics.write_topic(&reg_topic).await;
+        guard
+            .get_mut(&reg_topic)
+            .expect("reg topic")
+            .lazy_peers
+            .insert(peer_c);
+    }
+    PlumtreePubSub::flush_ihave_batches(
+        &local.topics,
+        &local.transport,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &send_path,
+            egress_limiter: &local.egress_limiter,
+            late_rotation: &mut late_rotation,
+        },
+    )
+    .await;
+    assert_eq!(
+        local_tr
+            .sent_frames_of_kind_to(peer_c, MessageKind::IHave)
+            .len(),
+        1
+    );
+    assert!(local
+        .topics
+        .read_topic(&reg_topic)
+        .await
+        .get(&reg_topic)
+        .expect("reg topic")
+        .pending_ihave
+        .is_empty());
+
+    // Contrast: when a filter IS installed and refuses all targets on a
+    // registered topic (`blocked > 0`), the batch IS consumed rather than looping.
+    let msg_id_2 = [0xf2; 32];
+    let refused = test_peer_id(53);
+    local.set_topic_peer_filter(Some(Arc::new(move |t, p| {
+        !(*t == reg_topic && *p == refused)
+    })));
+    {
+        let mut guard = local.topics.write_topic(&reg_topic).await;
+        let state = guard.get_mut(&reg_topic).expect("reg topic");
+        state.lazy_peers.clear();
+        state.lazy_peers.insert(refused);
+        state.pending_ihave.push_back(msg_id_2);
+    }
+    let blocked_before = local.wave2_stats().peer_filter_outbound_blocked;
+    PlumtreePubSub::flush_ihave_batches(
+        &local.topics,
+        &local.transport,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &send_path,
+            egress_limiter: &local.egress_limiter,
+            late_rotation: &mut late_rotation,
+        },
+    )
+    .await;
+    assert_eq!(
+        local.wave2_stats().peer_filter_outbound_blocked,
+        blocked_before + 1
+    );
+    assert!(local
+        .topics
+        .read_topic(&reg_topic)
+        .await
+        .get(&reg_topic)
+        .expect("reg topic")
+        .pending_ihave
+        .is_empty());
+}
+
+#[tokio::test]
+async fn wave2_all_refused_lazy_peers_consume_batch_and_refused_peers_do_not_starve_lazy_sample() {
+    let now = test_now();
+    let local_key = test_signing_key();
+    let local_tr = RecordingTransport::new(local_key.peer_id());
+    let local = PlumtreePubSub::new_with_task_control(
+        local_key.peer_id(),
+        Arc::clone(&local_tr),
+        local_key,
+        false,
+    );
+
+    // Negotiate Wave 2 with (WAVE2_D_LAZY_CAP + 2) refused peers and 2 admitted peers.
+    let refused_count = WAVE2_D_LAZY_CAP + 2;
+    let mut w2_refused_ids = Vec::with_capacity(refused_count);
+    for _ in 0..refused_count {
+        let key = test_signing_key();
+        let tr = RecordingTransport::new(key.peer_id());
+        let peer =
+            PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&tr), key, false);
+        negotiate_wave2_pair(&local, &local_tr, &peer, &tr, 1, now).await;
+        w2_refused_ids.push(peer.peer_id);
+    }
+    let mut w2_admitted_ids = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let key = test_signing_key();
+        let tr = RecordingTransport::new(key.peer_id());
+        let peer =
+            PlumtreePubSub::new_with_task_control(key.peer_id(), Arc::clone(&tr), key, false);
+        negotiate_wave2_pair(&local, &local_tr, &peer, &tr, 1, now).await;
+        w2_admitted_ids.push(peer.peer_id);
+    }
+
+    let legacy_refused_ids: Vec<PeerId> = (0..refused_count)
+        .map(|i| test_peer_id(100 + i as u8))
+        .collect();
+    let legacy_admitted_ids = vec![test_peer_id(120), test_peer_id(121)];
+
+    let refused_set: HashSet<PeerId> = w2_refused_ids
+        .iter()
+        .chain(legacy_refused_ids.iter())
+        .copied()
+        .collect();
+    let refused_filter_set = refused_set.clone();
+    local.set_topic_peer_filter(Some(Arc::new(move |_, p| !refused_filter_set.contains(p))));
+
+    // 1. Wave 2 topic whose ONLY unsigned IHAVE targets are refused lazy peers:
+    // batch must be consumed on the first tick, blocked counted, and no stall/loop.
+    let w2_only_refused_topic = TopicId::new([0xc1; 32]);
+    local
+        .publish_local(
+            w2_only_refused_topic,
+            Bytes::from_static(b"w2-only-refused"),
+        )
+        .await
+        .expect("publish w2 only refused");
+    {
+        let mut guard = local.topics.write_topic(&w2_only_refused_topic).await;
+        let state = guard
+            .get_mut(&w2_only_refused_topic)
+            .expect("w2 only refused");
+        state.lazy_peers.insert(w2_refused_ids[0]);
+        state.lazy_peers.insert(w2_refused_ids[1]);
+    }
+    let frames_before = local_tr.sent_frames().len();
+    let blocked_before = local.wave2_stats().peer_filter_outbound_blocked;
+    local.drive_wave2_flush_at(now, true, 1).await;
+    assert_eq!(local_tr.sent_frames().len(), frames_before);
+    assert_eq!(
+        local.wave2_stats().peer_filter_outbound_blocked,
+        blocked_before + 2
+    );
+    assert!(local
+        .topics
+        .read_topic(&w2_only_refused_topic)
+        .await
+        .get(&w2_only_refused_topic)
+        .expect("w2 only refused")
+        .pending_ihave
+        .is_empty());
+    // Second tick must not re-increment blocked counter.
+    let blocked_after_only_refused = local.wave2_stats().peer_filter_outbound_blocked;
+    local.drive_wave2_flush_at(now, true, 2).await;
+    assert_eq!(
+        local.wave2_stats().peer_filter_outbound_blocked,
+        blocked_after_only_refused
+    );
+
+    // 2. Wave 2 Normal-priority topic with > WAVE2_D_LAZY_CAP refused lazy peers
+    // plus 2 admitted lazy peers: refused peers must NOT starve admitted peers out
+    // of the D_lazy sample or mark them advertised unsent.
+    let w2_mixed_topic = TopicId::new([0xc2; 32]);
+    local
+        .publish_local(w2_mixed_topic, Bytes::from_static(b"w2-sample-starvation"))
+        .await
+        .expect("publish w2 mixed");
+    {
+        let mut guard = local.topics.write_topic(&w2_mixed_topic).await;
+        let state = guard.get_mut(&w2_mixed_topic).expect("w2 mixed");
+        for &p in &w2_refused_ids {
+            state.lazy_peers.insert(p);
+        }
+        for &p in &w2_admitted_ids {
+            state.lazy_peers.insert(p);
+        }
+    }
+    let w2_admitted_before: Vec<usize> = w2_admitted_ids
+        .iter()
+        .map(|p| local_tr.send_count_to(*p))
+        .collect();
+    let w2_refused_before: Vec<usize> = w2_refused_ids
+        .iter()
+        .map(|p| local_tr.send_count_to(*p))
+        .collect();
+    local.drive_wave2_flush_at(now, true, 3).await;
+    for (idx, p) in w2_admitted_ids.iter().enumerate() {
+        assert_eq!(
+            local_tr.send_count_to(*p),
+            w2_admitted_before[idx] + 1,
+            "admitted Wave 2 lazy peer {idx} must be sampled and served"
+        );
+    }
+    for (idx, p) in w2_refused_ids.iter().enumerate() {
+        assert_eq!(local_tr.send_count_to(*p), w2_refused_before[idx]);
+    }
+    assert!(local
+        .topics
+        .read_topic(&w2_mixed_topic)
+        .await
+        .get(&w2_mixed_topic)
+        .expect("w2 mixed")
+        .pending_ihave
+        .is_empty());
+
+    // 3. Unregistered legacy topic with > WAVE2_D_LAZY_CAP refused lazy peers
+    // plus 2 admitted legacy lazy peers: both admitted peers must be served.
+    let legacy_mixed_topic = TopicId::new([0xc3; 32]);
+    local
+        .publish_local(legacy_mixed_topic, Bytes::from_static(b"legacy-sample"))
+        .await
+        .expect("publish legacy mixed");
+    {
+        let mut guard = local.topics.write_topic(&legacy_mixed_topic).await;
+        let state = guard.get_mut(&legacy_mixed_topic).expect("legacy mixed");
+        for &p in &legacy_refused_ids {
+            state.lazy_peers.insert(p);
+        }
+        for &p in &legacy_admitted_ids {
+            state.lazy_peers.insert(p);
+        }
+    }
+    let send_path = local.send_path_context();
+    let mut late_rotation = LateOfferRotation::default();
+    PlumtreePubSub::flush_ihave_batches(
+        &local.topics,
+        &local.transport,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.outbound_budgets,
+        IhaveFlushEnv {
+            send_path: &send_path,
+            egress_limiter: &local.egress_limiter,
+            late_rotation: &mut late_rotation,
+        },
+    )
+    .await;
+    for p in &legacy_admitted_ids {
+        assert_eq!(
+            local_tr
+                .sent_frames_of_kind_to(*p, MessageKind::IHave)
+                .len(),
+            1,
+            "admitted legacy lazy peer must not be starved by refused peers"
+        );
+    }
+    for p in &legacy_refused_ids {
+        assert_eq!(local_tr.send_count_to(*p), 0);
+    }
+    assert!(local
+        .topics
+        .read_topic(&legacy_mixed_topic)
+        .await
+        .get(&legacy_mixed_topic)
+        .expect("legacy mixed")
+        .pending_ihave
+        .is_empty());
 }

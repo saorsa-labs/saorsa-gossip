@@ -272,7 +272,9 @@ const MAX_PEER_FILTER_PRUNE_PEERS: usize = 1024;
 /// Maximum refused-sender wire `PRUNE`s sent to one peer per `DUPLICATE_PRUNE_BACKOFF` window.
 const MAX_PEER_FILTER_PRUNES_PER_PEER_PER_WINDOW: usize = 64;
 /// Maximum per-topic timestamps retained per peer in [`PeerFilterPruneLimiter`].
-/// Matches the per-window cap because a peer cannot accumulate more live topics in one window.
+/// Caps per-peer memory at `MAX_PEER_FILTER_PRUNES_PER_PEER_PER_WINDOW` entries;
+/// if unexpired entries from a prior window fill the map after rollover, the oldest
+/// timestamp is evicted while `window_count` still caps total PRUNEs per window.
 const MAX_PEER_FILTER_PRUNE_TOPICS_PER_PEER: usize = MAX_PEER_FILTER_PRUNES_PER_PEER_PER_WINDOW;
 
 /// Per-peer budget for an EAGER republish / IHAVE flush send.
@@ -2573,6 +2575,8 @@ impl Drop for SendAttemptClaims {
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 handle.spawn(async move {
+                    // Dropped claims cannot carry classified evictions —
+                    // the send task was cancelled before completing.
                     let results = SendAttemptResults {
                         timed_out,
                         ..Default::default()
@@ -2672,6 +2676,8 @@ impl SendTaskSet {
                 Ok(Ok(PeerSendOutcome::Sent { observed })) => {
                     results.sent.push(PeerSendCompletion { attempt, observed });
                 }
+                // x0x #380: not-connected attempts are bucketed separately so
+                // they never reach the timeout/cooling accounting.
                 Ok(Ok(PeerSendOutcome::NotConnected)) => results.not_connected.push(attempt),
                 Ok(Ok(PeerSendOutcome::Filtered)) => results.filtered.push(attempt),
                 Ok(Ok(PeerSendOutcome::TimedOut | PeerSendOutcome::Deferred) | Err(_)) => {
@@ -5917,14 +5923,31 @@ impl TopicState {
     /// Wave 2 (#137): deterministically sample up to `cap` (`D_lazy`) lazy
     /// peers for a Normal/Bulk IHAVE round so lazy advertisement traffic stays
     /// `O(D_lazy)` regardless of mesh size.
+    #[cfg(test)]
     fn sample_lazy_peers_for_wave2(&self, topic: TopicId, tick: u64, cap: usize) -> Vec<PeerId> {
-        if self.lazy_peers.len() <= cap {
-            return self.lazy_peers.iter().copied().collect();
-        }
-        let mut ranked: Vec<([u8; 32], PeerId)> = self
+        self.sample_lazy_peers_for_wave2_filtered(topic, tick, cap, None)
+    }
+
+    /// Deterministically sample up to `cap` (`D_lazy`) admitted lazy peers so
+    /// refused peers cannot consume sample slots or starve admitted peers.
+    fn sample_lazy_peers_for_wave2_filtered(
+        &self,
+        topic: TopicId,
+        tick: u64,
+        cap: usize,
+        filter: Option<&TopicPeerFilter>,
+    ) -> Vec<PeerId> {
+        let admitted: Vec<PeerId> = self
             .lazy_peers
             .iter()
             .copied()
+            .filter(|peer| topic_peer_admitted_with(filter, &topic, peer))
+            .collect();
+        if admitted.len() <= cap {
+            return admitted;
+        }
+        let mut ranked: Vec<([u8; 32], PeerId)> = admitted
+            .into_iter()
             .map(|peer| {
                 let mut hasher = blake3::Hasher::new();
                 hasher.update(b"sg-wave2-dlazy");
@@ -9071,6 +9094,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
     /// Install or clear the per-topic, per-peer admission filter.
     ///
+    /// The filter is invoked under the topic write lock on several paths and
+    /// must not block, await, re-enter `PlumtreePubSub`, or acquire a lock held
+    /// across calls to `PlumtreePubSub`. Registered legacy-compat topics are
+    /// filtered too, though wire `PRUNE` is skipped for them because wire
+    /// `PRUNE` is protocol-forbidden on registered legacy-compat topics; only
+    /// the hop-local key-cache control topic is exempt.
+    ///
     /// After narrowing an installed filter (refusing peers that were previously
     /// admitted), callers must invoke [`Self::reapply_topic_peer_filter`] for
     /// each affected topic so refused peers are evicted from existing mesh sets
@@ -9297,6 +9327,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     }
 
     async fn prune_peer_filter_sender_at(&self, topic: TopicId, peer: PeerId, now: Instant) {
+        // Wire PRUNE is protocol-forbidden on registered legacy-compat topics
+        // (matching `send_wire_prune_if_capable` and signed/batch PRUNE ingress),
+        // so check before claiming a rate-limiter slot.
         if self.transport.migration.registered(topic)
             || !self.peer_supports_cap(peer, key_cache::CAP_WIRE_PRUNE_GRAFT)
         {
@@ -16271,11 +16304,42 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             all_selected.push(peer);
                         }
                     }
+                    let mut skipped_refused_wave2 = false;
                     let lazy_selected: Vec<PeerId> = if is_critical {
-                        state.lazy_peers.iter().copied().collect()
+                        state
+                            .lazy_peers
+                            .iter()
+                            .copied()
+                            .filter(|peer| {
+                                topic_peer_admitted_with(peer_filter.as_ref(), &topic_id, peer)
+                            })
+                            .collect()
                     } else {
-                        state.sample_lazy_peers_for_wave2(topic_id, coalesce_tick, WAVE2_D_LAZY_CAP)
+                        state.sample_lazy_peers_for_wave2_filtered(
+                            topic_id,
+                            coalesce_tick,
+                            WAVE2_D_LAZY_CAP,
+                            peer_filter.as_ref(),
+                        )
                     };
+                    if peer_filter.is_some() {
+                        let mut refused_lazy: u64 = 0;
+                        for &peer in &state.lazy_peers {
+                            if unsigned_peers.contains(&peer)
+                                && !all_selected.contains(&peer)
+                                && !topic_peer_admitted_with(peer_filter.as_ref(), &topic_id, &peer)
+                            {
+                                refused_lazy += 1;
+                            }
+                        }
+                        if refused_lazy > 0 {
+                            send_path
+                                .wave2_stats
+                                .peer_filter_outbound_blocked
+                                .fetch_add(refused_lazy, Ordering::Relaxed);
+                            skipped_refused_wave2 = true;
+                        }
+                    }
                     let selected_set: HashSet<PeerId> = lazy_selected.iter().copied().collect();
                     let unsampled_wave2: Vec<PeerId> = state
                         .lazy_peers
@@ -16292,7 +16356,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             all_selected.push(peer);
                         }
                     }
-                    if all_selected.is_empty() {
+                    if all_selected.is_empty() && !skipped_refused_wave2 {
                         continue;
                     }
 
@@ -16305,7 +16369,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     });
                     let mut queued_any_wave2 = false;
                     let mut any_wave2_target = false;
-                    let mut skipped_refused_wave2 = false;
                     let mut skipped_in_flight = false;
                     for &peer in &all_selected {
                         if !unsigned_peers.contains(&peer) {
@@ -16371,8 +16434,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         && !queued_any_wave2
                         && !skipped_in_flight
                     {
-                        for u in &unsampled_wave2 {
-                            state.record_ihave_handoff(&batch, *u);
+                        if any_wave2_target {
+                            for u in &unsampled_wave2 {
+                                state.record_ihave_handoff(&batch, *u);
+                            }
                         }
                         if Self::all_ihave_targets_done(
                             state,
@@ -17005,6 +17070,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             || is_critical
                             || !env.late_rotation.skip_normal_bulk_lazy;
                         let mut unsampled_legacy: Vec<PeerId> = Vec::new();
+                        let mut blocked_sampled_lazy: usize = 0;
                         if include_lazy_peers {
                             if !state.legacy_ihave_owed.is_empty() {
                                 let lazy_peers = &state.lazy_peers;
@@ -17023,10 +17089,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 && unregistered
                                 && state.lazy_peers.len() > WAVE2_D_LAZY_CAP
                             {
-                                let mut lazy_selected = state.sample_lazy_peers_for_wave2(
+                                let mut lazy_selected = state.sample_lazy_peers_for_wave2_filtered(
                                     *topic_id,
                                     env.late_rotation.legacy_lazy_sample_tick,
                                     WAVE2_D_LAZY_CAP,
+                                    peer_filter.as_ref(),
                                 );
                                 // Peers still owed an earlier sampled advert
                                 // join this sample on top of the cap.
@@ -17058,7 +17125,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                         && !ihave_targets.contains(&peer)
                                         && !transport.supports_unsigned_control_v1(peer)
                                     {
-                                        unsampled_legacy.push(peer);
+                                        if topic_peer_admitted_with(
+                                            peer_filter.as_ref(),
+                                            topic_id,
+                                            &peer,
+                                        ) {
+                                            unsampled_legacy.push(peer);
+                                        } else {
+                                            blocked_sampled_lazy += 1;
+                                        }
                                     }
                                 }
                             } else {
@@ -17100,16 +17175,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         ihave_targets.retain(|peer| {
                             topic_peer_admitted_with(peer_filter.as_ref(), topic_id, peer)
                         });
-                        let blocked = before_filter.saturating_sub(ihave_targets.len());
+                        let blocked = before_filter.saturating_sub(ihave_targets.len())
+                            + blocked_sampled_lazy;
                         if blocked > 0 {
                             env.send_path
                                 .wave2_stats
                                 .peer_filter_outbound_blocked
                                 .fetch_add(blocked as u64, Ordering::Relaxed);
                         }
-                        unsampled_legacy.retain(|peer| {
-                            topic_peer_admitted_with(peer_filter.as_ref(), topic_id, peer)
-                        });
                         // Never advertise cached v3 content-bound IDs to legacy
                         // peers lacking CAP_CONTENT_BOUND_MSG_ID (they cannot
                         // decode v3 headers and would waste IWANT pulls). Only
@@ -17247,6 +17320,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 }
                             }
                         } else {
+                            let had_admitted_target = !ihave_targets.is_empty();
                             // Only meaningful when an advert could have been
                             // byte-deferred or partially handed off across passes.
                             if env.egress_limiter.enforcing() || unregistered {
@@ -17259,8 +17333,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     }
                                 });
                             }
-                            if ihave_targets.is_empty() {
-                                if unregistered {
+                            if ihave_targets.is_empty() && (unregistered || blocked > 0) {
+                                if unregistered && (had_admitted_target || blocked == 0) {
                                     for peer in &unsampled_legacy {
                                         state.record_ihave_handoff(&batch, *peer);
                                     }
@@ -17273,7 +17347,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 ) {
                                     state.consume_flushed_ihave_batch(&batch);
                                 }
-                            } else {
+                            } else if !ihave_targets.is_empty() {
                                 let local_origin = batch.iter().any(|id| {
                                     state
                                         .message_cache
@@ -17551,11 +17625,20 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
                     state.prune_deferred_iwants(now);
                     let mut refused_deferred_iwants: u64 = 0;
+                    let outstanding_iwants = &mut state.outstanding_iwants;
                     state.deferred_iwants.retain(|entry| {
                         if topic_peer_admitted_with(peer_filter.as_ref(), topic_id, &entry.peer) {
                             true
                         } else {
                             refused_deferred_iwants += 1;
+                            for msg_id in &entry.msg_ids {
+                                if outstanding_iwants
+                                    .get(msg_id)
+                                    .is_some_and(|pending| pending.peer == entry.peer)
+                                {
+                                    outstanding_iwants.remove(msg_id);
+                                }
+                            }
                             false
                         }
                     });

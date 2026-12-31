@@ -9163,7 +9163,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if !self.claim_refused_topic_prune_slot(topic, peer, now) {
             return;
         }
-        if self.send_wire_prune_if_capable(topic, peer).await {
+        if self
+            .send_wire_prune_if_capable_outcome(topic, peer)
+            .await
+            .is_some()
+        {
             self.wave2_stats
                 .refused_topic_prune_sent
                 .fetch_add(1, Ordering::Relaxed);
@@ -15373,11 +15377,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     /// Wave 2 (#137): emit wire `PRUNE(topic)` to `peer` if `peer` negotiated
     /// `CAP_WIRE_PRUNE_GRAFT` (unsigned batch when `CAP_UNSIGNED_CONTROL_V1`
     /// is also negotiated; signed `MessageKind::Prune` otherwise).
-    async fn send_wire_prune_if_capable(&self, topic: TopicId, peer: PeerId) -> bool {
+    async fn send_wire_prune_if_capable_outcome(
+        &self,
+        topic: TopicId,
+        peer: PeerId,
+    ) -> Option<PeerSendOutcome> {
         if self.transport.migration.registered(topic)
             || !self.peer_supports_cap(peer, key_cache::CAP_WIRE_PRUNE_GRAFT)
         {
-            return false;
+            return None;
         }
         let wire = if self.peer_supports_cap(peer, key_cache::CAP_UNSIGNED_CONTROL_V1) {
             let Ok(bytes) =
@@ -15385,7 +15393,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     topic,
                 }])
             else {
-                return false;
+                return None;
             };
             self.wave2_stats
                 .unsigned_control_batches_sent
@@ -15409,7 +15417,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             };
             match postcard::to_stdvec(&msg) {
                 Ok(bytes) => bytes.into(),
-                Err(_) => return false,
+                Err(_) => return None,
             }
         };
         let outcome = self
@@ -15421,13 +15429,19 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 "PRUNE",
                 false,
             )
-            .await;
-        if outcome.is_ok() {
-            self.wave2_stats
-                .wire_prune_sent
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        matches!(outcome, Ok(PeerSendOutcome::Sent { .. }))
+            .await
+            .ok()?;
+        self.wave2_stats
+            .wire_prune_sent
+            .fetch_add(1, Ordering::Relaxed);
+        Some(outcome)
+    }
+
+    async fn send_wire_prune_if_capable(&self, topic: TopicId, peer: PeerId) -> bool {
+        matches!(
+            self.send_wire_prune_if_capable_outcome(topic, peer).await,
+            Some(PeerSendOutcome::Sent { .. })
+        )
     }
 
     /// Wave 2 (#137): emit wire `IDONTWANT(topic, [msg_id])` to eager mesh

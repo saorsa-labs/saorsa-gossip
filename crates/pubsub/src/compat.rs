@@ -957,6 +957,7 @@ pub(crate) struct PolicyTransport<T> {
     pub(crate) migration: Arc<LegacyMigration>,
     key: Arc<MlDsaKeyPair>,
     key_cache: Option<Arc<Mutex<crate::key_cache::KeyCache>>>,
+    control_notify: Option<Arc<tokio::sync::Notify>>,
 }
 impl<T> PolicyTransport<T> {
     #[cfg(test)]
@@ -966,6 +967,7 @@ impl<T> PolicyTransport<T> {
             migration: Arc::new(LegacyMigration::default()),
             key,
             key_cache: None,
+            control_notify: None,
         }
     }
     pub(crate) fn new_with_key_cache(
@@ -978,7 +980,12 @@ impl<T> PolicyTransport<T> {
             migration: Arc::new(LegacyMigration::default()),
             key,
             key_cache: Some(cache),
+            control_notify: None,
         }
+    }
+    pub(crate) fn with_control_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.control_notify = Some(notify);
+        self
     }
 }
 impl<T: GossipTransport + 'static> PolicyTransport<T> {
@@ -1050,9 +1057,9 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         let Some(session) = self.authenticated_session(peer) else {
             return bytes.clone();
         };
-        let (supported_v3, priority_hint) = match cache.lock() {
+        let (supported_v3, priority_hint, new_session) = match cache.lock() {
             Ok(mut state) => {
-                state.observe_session(session, Instant::now());
+                let inserted = state.observe_session(session, Instant::now());
                 let v3 = state.supports_v3(session);
                 // Issue #99: emit the 7-byte hop-local priority hint only for
                 // non-default priorities (`Critical` / `Bulk`). Unregistered
@@ -1061,10 +1068,15 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
                 let hint = (priority != TopicPriority::Normal
                     && state.supports_cap(session, crate::key_cache::CAP_PRIORITY_HINT_V1))
                 .then_some(priority);
-                (v3, hint)
+                (v3, hint, inserted)
             }
-            Err(_) => (false, None),
+            Err(_) => (false, None, false),
         };
+        if new_session {
+            if let Some(notify) = &self.control_notify {
+                notify.notify_one();
+            }
+        }
         if crate::key_cache::is_v3(bytes) || crate::control_batch::is_control_batch(bytes) {
             if let Some(hint) = priority_hint {
                 let is_reserved = crate::key_cache::inspect_header(bytes)

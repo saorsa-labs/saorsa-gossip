@@ -29,6 +29,12 @@ pub mod compat;
 mod control_batch;
 mod key_cache;
 pub mod peer_scoring;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod signed_ihave_tests;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod sticky_prune_tests;
 pub mod timing;
 #[cfg(test)]
 mod topic_memory_tests;
@@ -134,6 +140,9 @@ const PEER_SCORE_V2_RETENTION: Duration = Duration::from_secs(3600);
 
 /// Maximum IHAVE batch size (per SPEC.md)
 const MAX_IHAVE_BATCH_SIZE: usize = 1024;
+// Every `IhaveFlushWork` producer caps its batch at `MAX_IHAVE_BATCH_SIZE`, and
+// the whole batch is recorded as advertised, so one unsigned op must hold it.
+const _: () = assert!(MAX_IHAVE_BATCH_SIZE <= control_batch::MAX_IDS_PER_CONTROL_OP);
 
 /// Cap on a topic's pending-IHAVE queue, mirroring the cap the #59
 /// withheld-entry list already applies (`MAX_IHAVE_BATCH_SIZE` = one full
@@ -241,6 +250,14 @@ const MAX_PREFERRED_EAGER_PEERS: usize = 8;
 /// Wave 1 (#136): backoff after duplicate-triggered local PRUNE so the 30 s
 /// `maintain_degree_at` pass does not immediately re-graft a redundant eager peer.
 const DUPLICATE_PRUNE_BACKOFF: Duration = Duration::from_secs(10);
+
+/// How long after a PRUNE its unserved backoff may still be resumed on a new
+/// connection (XX-316 P1 #8). Measured from the PRUNE itself and never
+/// extended by a reconnect, so a flapping peer cannot be held forever.
+const PRUNE_MEMORY_TTL: Duration = Duration::from_secs(300);
+
+/// Per-topic bound on disconnected peers with a remembered PRUNE backoff.
+const MAX_PARKED_PRUNES_PER_TOPIC: usize = 256;
 
 /// Per-peer budget for an EAGER republish / IHAVE flush send.
 ///
@@ -2898,7 +2915,7 @@ async fn refresh_connected_peers_snapshot_once<T: GossipTransport + 'static>(
 
             let eager_pruned = eager_before.saturating_sub(state.eager_peers.len());
             let lazy_pruned = lazy_before.saturating_sub(state.lazy_peers.len());
-            let removed_cooling = state.clear_disconnected_peer_cooling(&connected);
+            let removed_cooling = state.clear_disconnected_peer_cooling(&connected, now);
             for peer in &removed_cooling {
                 stage_stats.clear_peer_suppression(*topic, *peer);
             }
@@ -4770,6 +4787,14 @@ struct LateOfferRotation {
     /// ([`MAX_DEFERRED_REPLY_RETRIES_PER_FLUSH`]) can then not keep spending
     /// on the same unclaimable entries while later ones wait.
     deferred_reply_cursor: usize,
+    /// Rotating sample tick for bounded Normal/Bulk legacy lazy-peer fan-out.
+    legacy_lazy_sample_tick: u64,
+    /// When true (2 out of 3 100 ms legacy ticks), Normal/Bulk unregistered
+    /// `lazy_peers` wait for the 300 ms coalesced tick while Critical topics,
+    /// registered legacy-compat topics, direct recovery targets, and deferred
+    /// replies still flush every 100 ms. Defaults to `false` for shutdown and
+    /// direct test ticks.
+    skip_normal_bulk_lazy: bool,
 }
 
 /// Send-side wiring the 100 ms IHAVE flush needs beyond the topic map,
@@ -4803,9 +4828,10 @@ struct IhaveFlushWork {
     /// so neither partition can consume shared IDs from `pending_ihave` or wipe
     /// `ihave_advertised` while the sibling partition still has pending targets.
     partition_union: Option<(Vec<MessageIdType>, Vec<PeerId>, bool)>,
-    /// Only set for unregistered topics whose targets all negotiated
-    /// `CAP_UNSIGNED_CONTROL_V1`.
-    unsigned_control: bool,
+    /// Non-Wave-2 lazy peers omitted by `WAVE2_D_LAZY_CAP` sampling on
+    /// Normal/Bulk unregistered topics; marked handed off once the sampled
+    /// sends complete so `pending_ihave` is consumed cleanly.
+    unsampled_legacy: Vec<PeerId>,
 }
 
 struct DueGraftTask {
@@ -4972,6 +4998,22 @@ const fn nonzero_capacity(capacity: usize) -> NonZeroUsize {
     }
 }
 
+/// Eager re-graft hold for a connected peer after a PRUNE.
+#[derive(Clone, Copy, Debug)]
+struct PruneBackoff {
+    /// The peer stays out of the eager set until this instant.
+    until: Instant,
+    /// Absolute end of this PRUNE's effect, across every reconnect.
+    forget_at: Instant,
+}
+
+/// The unserved part of a [`PruneBackoff`] while its peer is disconnected.
+#[derive(Clone, Copy, Debug)]
+struct ParkedPrune {
+    remaining: Duration,
+    forget_at: Instant,
+}
+
 struct TopicState {
     /// Spanning tree peers (forward EAGER)
     eager_peers: HashSet<PeerId>,
@@ -5014,6 +5056,11 @@ struct TopicState {
     pending_ihave: VecDeque<MessageIdType>,
     /// Successful IHAVE handoffs, bounded by `pending_ihave` membership.
     ihave_advertised: HashMap<MessageIdType, HashSet<PeerId>>,
+    /// Legacy lazy peers sampled for a Normal/Bulk IHAVE that has not been
+    /// handed off yet (byte budget, busy permit, failed send). They stay in
+    /// every later sample until served, so resampling cannot drop the advert.
+    /// Pruned to current legacy `lazy_peers` at each sample.
+    legacy_ihave_owed: HashSet<PeerId>,
     /// Cursor-only catch-up offers for currently connected peers. Message ids
     /// remain owned by the bounded cache and are derived again on each retry.
     late_local_offers: HashMap<PeerId, LateLocalOffer>,
@@ -5060,9 +5107,13 @@ struct TopicState {
     last_activity: Instant,
     /// Send-side timeout/cooldown state keyed by peer for this topic.
     peer_cooling: HashMap<PeerId, PeerCoolingState>,
-    /// Wave 1 (#136): peers recently demoted on duplicate receipt are held out
-    /// of eager re-graft until the deadline expires (`DUPLICATE_PRUNE_BACKOFF`).
-    prune_backoff: HashMap<PeerId, Instant>,
+    /// Wave 1 (#136): peers recently demoted by a wire PRUNE or on duplicate
+    /// receipt are held out of eager re-graft until the deadline expires (`DUPLICATE_PRUNE_BACKOFF`).
+    prune_backoff: HashMap<PeerId, PruneBackoff>,
+    /// Unserved `prune_backoff` of disconnected peers, resumed when the peer
+    /// rejoins the topic. At most `MAX_PARKED_PRUNES_PER_TOPIC` entries, each
+    /// dropped `PRUNE_MEMORY_TTL` after its PRUNE.
+    parked_prunes: HashMap<PeerId, ParkedPrune>,
     /// Last score-driven eager replacement pass.
     last_opportunistic_graft: Option<Instant>,
     /// Local publishes whose eligible eager fan-out set was empty (issue
@@ -5410,6 +5461,7 @@ impl TopicState {
             ),
             pending_ihave: VecDeque::new(),
             ihave_advertised: HashMap::new(),
+            legacy_ihave_owed: HashSet::new(),
             late_local_offers: HashMap::new(),
             stranded_ihave: Vec::new(),
             lazy_withheld: Vec::new(),
@@ -5427,6 +5479,7 @@ impl TopicState {
             last_activity: Instant::now(),
             peer_cooling: HashMap::new(),
             prune_backoff: HashMap::new(),
+            parked_prunes: HashMap::new(),
             last_opportunistic_graft: None,
             zero_fanout_publishes: 0,
             last_zero_fanout_warn: None,
@@ -5925,14 +5978,12 @@ impl TopicState {
                 return false;
             };
             self.prune_peer(peer);
-            self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
+            self.arm_prune_backoff(peer, now);
             let _ = self.graft_peer_at(replacement, now);
             return true;
         }
         if self.prune_peer(peer) {
-            self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
+            self.arm_prune_backoff(peer, now);
             true
         } else {
             false
@@ -6349,6 +6400,9 @@ impl TopicState {
         let ids: HashSet<MessageIdType> = batch.iter().copied().collect();
         self.pending_ihave.retain(|id| !ids.contains(id));
         self.ihave_advertised.retain(|id, _| !ids.contains(id));
+        if self.pending_ihave.is_empty() {
+            self.legacy_ihave_owed.clear();
+        }
         if let Some(excluded) = self.ihave_excluded_peers.as_mut() {
             for id in batch {
                 excluded.pop(id);
@@ -6632,7 +6686,9 @@ impl TopicState {
                 || state.recovery_probe_in_flight
         });
         self.prune_backoff
-            .retain(|peer, until| is_member(peer) && *until > now);
+            .retain(|peer, backoff| is_member(peer) && backoff.until > now);
+        self.parked_prunes
+            .retain(|_, parked| parked.forget_at > now);
     }
 
     fn clean_cache(&mut self) {
@@ -6886,7 +6942,7 @@ impl TopicState {
             && self
                 .prune_backoff
                 .get(&peer)
-                .is_none_or(|&until| until <= now)
+                .is_none_or(|backoff| backoff.until <= now)
     }
 
     fn record_inbound_peer_activity_at(&mut self, peer: PeerId, now: Instant) -> bool {
@@ -7329,17 +7385,18 @@ impl TopicState {
     /// the peer leaves both sets entirely: a peer with no live connection is
     /// not a mesh member, and the periodic `set_topic_peers` /
     /// connected-set refresh re-adds it the moment the transport reports it
-    /// connected again. Returns which sets the peer actually left, for the
-    /// eviction diagnostic.
+    /// connected again. An unserved PRUNE backoff is parked for that return.
+    /// Returns which sets the peer actually left, for the eviction diagnostic.
     fn evict_not_connected_peer(&mut self, peer: PeerId) -> NotConnectedEviction {
         let eager = self.eager_peers.remove(&peer);
         let lazy = self.lazy_peers.remove(&peer);
+        self.legacy_ihave_owed.remove(&peer);
         self.late_local_offers.remove(&peer);
         // PR #106 review r3: custody and in-flight reply claims do not
         // outlive the connection (the disconnect transition).
         self.drop_eager_reply_records_for_peer(peer);
         let cooling = self.peer_cooling.remove(&peer).is_some();
-        self.prune_backoff.remove(&peer);
+        self.park_prune_backoff(peer, Instant::now());
         NotConnectedEviction {
             eager,
             lazy,
@@ -7347,7 +7404,75 @@ impl TopicState {
         }
     }
 
-    fn clear_disconnected_peer_cooling(&mut self, connected_set: &HashSet<PeerId>) -> Vec<PeerId> {
+    /// Hold `peer` out of the eager set for `DUPLICATE_PRUNE_BACKOFF`.
+    fn arm_prune_backoff(&mut self, peer: PeerId, now: Instant) {
+        self.prune_backoff.insert(
+            peer,
+            PruneBackoff {
+                until: now + DUPLICATE_PRUNE_BACKOFF,
+                forget_at: now + PRUNE_MEMORY_TTL,
+            },
+        );
+    }
+
+    /// `peer` disconnected: stop its PRUNE backoff clock and remember what is
+    /// left. Time parked does not count, or any outage longer than the backoff
+    /// would erase the hold. An empty transport snapshot fails open and parks
+    /// nothing, so there the clock keeps running.
+    fn park_prune_backoff(&mut self, peer: PeerId, now: Instant) {
+        let Some(backoff) = self.prune_backoff.remove(&peer) else {
+            return;
+        };
+        let remaining = backoff.until.saturating_duration_since(now);
+        if remaining.is_zero() {
+            return;
+        }
+        if self.parked_prunes.len() >= MAX_PARKED_PRUNES_PER_TOPIC {
+            // Smallest `forget_at` first, so expired entries go before live ones.
+            let oldest = self
+                .parked_prunes
+                .iter()
+                .min_by_key(|(_, parked)| parked.forget_at)
+                .map(|(&oldest, _)| oldest);
+            if let Some(oldest) = oldest {
+                self.parked_prunes.remove(&oldest);
+            }
+        }
+        self.parked_prunes.insert(
+            peer,
+            ParkedPrune {
+                remaining,
+                forget_at: backoff.forget_at,
+            },
+        );
+    }
+
+    /// `peer` rejoined the topic: resume the backoff it had not yet served.
+    fn resume_prune_backoff(&mut self, peer: PeerId, now: Instant) {
+        let Some(parked) = self.parked_prunes.remove(&peer) else {
+            return;
+        };
+        if parked.forget_at <= now {
+            return;
+        }
+        self.prune_backoff.insert(
+            peer,
+            PruneBackoff {
+                until: (now + parked.remaining).min(parked.forget_at),
+                forget_at: parked.forget_at,
+            },
+        );
+    }
+
+    /// Drop send-timeout cooling for peers outside `connected_set` (a new
+    /// connection is a new path) and park their PRUNE backoff (an eager hold
+    /// set by the peer's PRUNE or by our own duplicate demotion, which a new
+    /// connection does not lift).
+    fn clear_disconnected_peer_cooling(
+        &mut self,
+        connected_set: &HashSet<PeerId>,
+        now: Instant,
+    ) -> Vec<PeerId> {
         let removed: Vec<PeerId> = self
             .peer_cooling
             .keys()
@@ -7357,8 +7482,15 @@ impl TopicState {
         for peer in &removed {
             self.peer_cooling.remove(peer);
         }
-        self.prune_backoff
-            .retain(|peer, _| connected_set.contains(peer));
+        let disconnected: Vec<PeerId> = self
+            .prune_backoff
+            .keys()
+            .filter(|peer| !connected_set.contains(peer))
+            .copied()
+            .collect();
+        for peer in disconnected {
+            self.park_prune_backoff(peer, now);
+        }
         removed
     }
 
@@ -7387,8 +7519,7 @@ impl TopicState {
             return false;
         }
         if self.prune_peer(peer) {
-            self.prune_backoff
-                .insert(peer, now + DUPLICATE_PRUNE_BACKOFF);
+            self.arm_prune_backoff(peer, now);
             true
         } else {
             false
@@ -7404,6 +7535,7 @@ impl TopicState {
         }
 
         if self.lazy_peers.remove(&peer) {
+            self.legacy_ihave_owed.remove(&peer);
             self.eager_peers.insert(peer);
             debug!(peer_id = %peer, "GRAFT: moved peer from lazy to eager");
             true
@@ -7489,11 +7621,12 @@ impl TopicState {
         (pruned, grafted)
     }
 
-    fn add_new_peer_lazy(&mut self, peer: PeerId) -> bool {
+    fn add_new_peer_lazy(&mut self, peer: PeerId, now: Instant) -> bool {
         if self.eager_peers.contains(&peer) || self.lazy_peers.contains(&peer) {
             return false;
         }
         self.lazy_peers.insert(peer);
+        self.resume_prune_backoff(peer, now);
         true
     }
 
@@ -7508,7 +7641,7 @@ impl TopicState {
     }
 
     fn maintain_degree_at(&mut self, now: Instant) -> (usize, usize) {
-        self.prune_backoff.retain(|_, until| *until > now);
+        self.prune_backoff.retain(|_, backoff| backoff.until > now);
         let (mut pruned, mut grafted) = self.apply_preferred_eager_at(now);
 
         if self.eager_peers.len() > self.max_eager_degree {
@@ -8949,33 +9082,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             continue;
                         }
                     }
-                    let sessions = match cache.lock() {
-                        Ok(guard) => guard.sessions(),
-                        Err(_) => break,
-                    };
-                    for session in sessions {
-                        if transport.authenticated_session(session.peer) != Some(session) {
-                            if let Ok(mut guard) = cache.lock() { guard.forget_stale(session); }
-                            continue;
-                        }
-                        loop {
-                            let control = match cache.lock() {
-                                Ok(mut guard) => guard.next_control(session, Instant::now()),
-                                Err(_) => None,
-                            };
-                            let Some(control) = control else { break; };
-                            let result = Self::send_key_cache_control(
-                                &transport, &signing_key, &egress_limiter, &stage_stats,
-                                session, control.clone(),
-                            ).await;
-                            if let Ok(mut guard) = cache.lock() {
-                                guard.control_result(session, &control, result.is_ok());
-                            }
-                            if let Err(error) = result {
-                                debug!(peer = %session.peer, %error, "key-cache control send failed");
-                                break;
-                            }
-                        }
+                    if !Self::flush_key_cache_controls(
+                        &cache,
+                        &transport,
+                        &signing_key,
+                        &egress_limiter,
+                        &stage_stats,
+                        Instant::now,
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             });
@@ -8983,6 +9100,55 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 tasks.push(task);
             }
         }
+    }
+
+    /// Send every key-cache control frame that is due on a live session. One
+    /// pass of the control flusher; `clock` is injected so tests can drive the
+    /// retry backoff. Returns `false` if the key cache is poisoned.
+    async fn flush_key_cache_controls(
+        cache: &std::sync::Mutex<key_cache::KeyCache>,
+        transport: &Arc<PolicyTransport<T>>,
+        signing_key: &Arc<saorsa_gossip_identity::MlDsaKeyPair>,
+        egress_limiter: &Arc<egress::LeafEgressLimiter>,
+        stage_stats: &Arc<PubSubStageStats>,
+        clock: impl Fn() -> Instant,
+    ) -> bool {
+        let sessions = match cache.lock() {
+            Ok(guard) => guard.sessions(),
+            Err(_) => return false,
+        };
+        for session in sessions {
+            if transport.authenticated_session(session.peer) != Some(session) {
+                if let Ok(mut guard) = cache.lock() {
+                    guard.forget_stale(session);
+                }
+                continue;
+            }
+            loop {
+                let control = match cache.lock() {
+                    Ok(mut guard) => guard.next_control(session, clock()),
+                    Err(_) => None,
+                };
+                let Some(control) = control else { break };
+                let result = Self::send_key_cache_control(
+                    transport,
+                    signing_key,
+                    egress_limiter,
+                    stage_stats,
+                    session,
+                    control.clone(),
+                )
+                .await;
+                if let Ok(mut guard) = cache.lock() {
+                    guard.control_result(session, &control, result.is_ok());
+                }
+                if let Err(error) = result {
+                    debug!(peer = %session.peer, %error, "key-cache control send failed");
+                    break;
+                }
+            }
+        }
+        true
     }
 
     async fn send_key_cache_control(
@@ -9074,6 +9240,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
             }
         })?;
+        let mut replay_adverts = false;
         let (replay, wake_control_flusher) = {
             let mut cache = self
                 .key_cache
@@ -9089,12 +9256,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     flags,
                     acked_peer_flags,
                 } => {
-                    if let Err(error) =
-                        cache.received_capabilities(session, flags, acked_peer_flags)
-                    {
-                        cache.malformed_control();
-                        return Err(error);
-                    }
+                    replay_adverts = cache
+                        .received_capabilities(session, flags, acked_peer_flags)
+                        .inspect_err(|_| cache.malformed_control())?;
                     (Vec::new(), true)
                 }
                 key_cache::Control::Ack { key_ids } => {
@@ -9123,6 +9287,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if wake_control_flusher {
             self.key_cache_control_notify.notify_one();
         }
+        if replay_adverts {
+            self.replay_local_adverts(from).await;
+        }
         for frame in replay {
             let success = Box::pin(self.dispatch_message(from, Some(session), frame))
                 .await
@@ -9134,6 +9301,25 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         Ok(())
     }
 
+    /// Offer `peer` every cached local publish again. It lost its session state
+    /// and may have rejected unsigned adverts that we recorded as delivered,
+    /// and this node may be the only source of those messages. Registered
+    /// topics always use signed adverts, which the peer accepts in any state.
+    async fn replay_local_adverts(&self, peer: PeerId) {
+        let now = Instant::now();
+        let mut shards = self.topics.write_all().await;
+        for (topic, state) in shards.iter_mut().flat_map(|shard| shard.iter_mut()) {
+            if self.transport.migration.registered(*topic)
+                || !(state.eager_peers.contains(&peer) || state.lazy_peers.contains(&peer))
+            {
+                continue;
+            }
+            // Restart any offer in progress: its cursor may be past lost ids.
+            state.late_local_offers.remove(&peer);
+            state.queue_late_local_offer(peer, now);
+        }
+    }
+
     /// Receive a frame with its authenticated connection provenance. The caller
     /// must carry this token from the actual receive connection, not look it up
     /// after dequeue. Legacy frames on registered topics require this entry point.
@@ -9143,8 +9329,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         data: Bytes,
     ) -> Result<()> {
         if self.transport.authenticated_session(session.peer) == Some(session) {
-            if let Ok(mut cache) = self.key_cache.lock() {
-                cache.observe_session(session, Instant::now());
+            let new_session = self
+                .key_cache
+                .lock()
+                .is_ok_and(|mut cache| cache.observe_session(session, Instant::now()));
+            if new_session {
+                self.key_cache_control_notify.notify_one();
             }
         }
         self.dispatch_message(session.peer, Some(session), data)
@@ -9843,11 +10033,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .unwrap_or_else(|| Arc::from(signing_key.public_key()));
         let confirmed_wave2_sessions = key_cache_state.confirmed_wave2_sessions_counter();
         let key_cache = Arc::new(Mutex::new(key_cache_state));
-        let transport = Arc::new(PolicyTransport::new_with_key_cache(
-            transport,
-            Arc::clone(&signing_key),
-            Arc::clone(&key_cache),
-        ));
+        let key_cache_control_notify = Arc::new(tokio::sync::Notify::new());
+        let transport = Arc::new(
+            PolicyTransport::new_with_key_cache(
+                transport,
+                Arc::clone(&signing_key),
+                Arc::clone(&key_cache),
+            )
+            .with_control_notify(Arc::clone(&key_cache_control_notify)),
+        );
         let pubsub = Self {
             topics: Arc::new(ShardedTopicMap::new()),
             peer_id,
@@ -9879,7 +10073,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             refused_topic_filter: Arc::new(StdRwLock::new(None)),
             refused_prune_limiter: Arc::new(Mutex::new(RefusedPruneLimiter::default())),
             critical_flush_notify: Arc::new(tokio::sync::Notify::new()),
-            key_cache_control_notify: Arc::new(tokio::sync::Notify::new()),
+            key_cache_control_notify,
             confirmed_wave2_sessions,
             wave2_graft_timers_pending: Arc::new(AtomicUsize::new(0)),
             wave2_critical_ihave_pending: Arc::new(AtomicBool::new(false)),
@@ -13252,7 +13446,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Unknown senders enter LAZY first. Score-aware maintenance decides
         // whether they are needed in the bounded EAGER mesh.
         let now = Instant::now();
-        if state.add_new_peer_lazy(from) {
+        if state.add_new_peer_lazy(from, now) {
             debug!(peer_id = %from, topic = ?topic, "Added sender to lazy_peers");
             let (pruned, grafted) = state.maintain_degree_at(now);
             if pruned > 0 {
@@ -13833,8 +14027,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             if !refused {
                 // GRAFT only when bounded score-aware maintenance chooses the
                 // requester; an IWANT burst must not bypass mesh degree caps.
-                state.add_new_peer_lazy(from);
-                let (pruned, grafted) = state.maintain_degree_at(Instant::now());
+                let now = Instant::now();
+                state.add_new_peer_lazy(from, now);
+                let (pruned, grafted) = state.maintain_degree_at(now);
                 if pruned > 0 {
                     self.stage_stats.record_prunes(pruned);
                 }
@@ -15117,6 +15312,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let mut normal_coalesce_interval = time::interval(WAVE2_NORMAL_COALESCE_INTERVAL);
             normal_coalesce_interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
             let mut coalesce_tick: u64 = 0;
+            let mut legacy_tick: u64 = 0;
             let mut wave2_in_flight: tokio::task::JoinSet<Wave2SendCompletion> =
                 tokio::task::JoinSet::new();
             let mut in_flight_normal_peers: HashMap<PeerId, usize> = HashMap::new();
@@ -15193,6 +15389,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         wave2_in_flight.abort_all();
                         in_flight_normal_peers.clear();
                         in_flight_normal_tasks.clear();
+                        late_rotation.skip_normal_bulk_lazy = false;
                         Self::flush_ihave_batches(
                             &topics,
                             &transport,
@@ -15334,6 +15531,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         );
                     }
                     _ = legacy_interval.tick() => {
+                        late_rotation.skip_normal_bulk_lazy = !legacy_tick.is_multiple_of(3);
+                        legacy_tick = legacy_tick.wrapping_add(1);
                         Self::flush_ihave_batches(
                             &topics,
                             &transport,
@@ -16176,20 +16375,99 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 ihave_targets.push(peer);
                             }
                         }
-                        for peer in state.lazy_peers.iter().copied() {
-                            if !ihave_targets.contains(&peer) {
-                                ihave_targets.push(peer);
+                        let unregistered = !transport.migration.registered(*topic_id);
+                        let is_critical = env.send_path.admission.registry().priority_for(topic_id)
+                            == TopicPriority::Critical;
+                        let include_lazy_peers = !unregistered
+                            || is_critical
+                            || !env.late_rotation.skip_normal_bulk_lazy;
+                        let mut unsampled_legacy: Vec<PeerId> = Vec::new();
+                        if include_lazy_peers {
+                            if !state.legacy_ihave_owed.is_empty() {
+                                let lazy_peers = &state.lazy_peers;
+                                let advertised = &state.ihave_advertised;
+                                state.legacy_ihave_owed.retain(|peer| {
+                                    lazy_peers.contains(peer)
+                                        && !transport.supports_unsigned_control_v1(*peer)
+                                        && batch.iter().any(|id| {
+                                            !advertised
+                                                .get(id)
+                                                .is_some_and(|peers| peers.contains(peer))
+                                        })
+                                });
+                            }
+                            if !is_critical
+                                && unregistered
+                                && state.lazy_peers.len() > WAVE2_D_LAZY_CAP
+                            {
+                                let mut lazy_selected = state.sample_lazy_peers_for_wave2(
+                                    *topic_id,
+                                    env.late_rotation.legacy_lazy_sample_tick,
+                                    WAVE2_D_LAZY_CAP,
+                                );
+                                // Peers still owed an earlier sampled advert
+                                // join this sample on top of the cap.
+                                for peer in state.legacy_ihave_owed.iter().copied() {
+                                    if !lazy_selected.contains(&peer) {
+                                        lazy_selected.push(peer);
+                                    }
+                                }
+                                for peer in lazy_selected.iter().copied() {
+                                    if !transport.supports_unsigned_control_v1(peer)
+                                        && state.ihave_target_pending(&batch, peer)
+                                    {
+                                        state.legacy_ihave_owed.insert(peer);
+                                    }
+                                }
+                                let selected_set: HashSet<PeerId> =
+                                    lazy_selected.iter().copied().collect();
+                                for peer in lazy_selected {
+                                    if !ihave_targets.contains(&peer) {
+                                        ihave_targets.push(peer);
+                                    }
+                                }
+                                for peer in state.lazy_peers.iter().copied() {
+                                    if !selected_set.contains(&peer)
+                                        && !ihave_targets.contains(&peer)
+                                        && !transport.supports_unsigned_control_v1(peer)
+                                    {
+                                        unsampled_legacy.push(peer);
+                                    }
+                                }
+                            } else {
+                                for peer in state.lazy_peers.iter().copied() {
+                                    if !ihave_targets.contains(&peer) {
+                                        ihave_targets.push(peer);
+                                    }
+                                }
                             }
                         }
                         // Wave 2 (#137): peers with negotiated unsigned 1-hop
                         // control are served by `prepare_wave2_flush_work`
                         // (<= 20 ms for Critical, 300 ms coalesced cross-topic
-                        // for Normal/Bulk); keep signed 100 ms legacy IHAVEs
-                        // strictly for non-Wave-2 peers or registered topics.
-                        let unregistered = !transport.migration.registered(*topic_id);
+                        // for Normal/Bulk); keep signed legacy IHAVEs strictly
+                        // for non-Wave-2 peers or registered topics.
                         if unregistered {
                             ihave_targets
                                 .retain(|peer| !transport.supports_unsigned_control_v1(*peer));
+                            // Match Wave 2's sender/advertiser exclusion so we
+                            // never sign a 3.5–5.4 KiB IHAVE back to a legacy
+                            // peer that already delivered or advertised every
+                            // ID in this batch.
+                            ihave_targets.retain(|peer| {
+                                if batch
+                                    .iter()
+                                    .all(|id| state.is_peer_excluded_from_ihave(id, *peer, now))
+                                {
+                                    state.record_ihave_handoff(&batch, *peer);
+                                    state.record_lazy_withheld_advertised(&batch, &[*peer]);
+                                    state.record_stranded_ihave_advertised(&batch, *peer);
+                                    state.legacy_ihave_owed.remove(peer);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
                         }
                         // Never advertise cached v3 content-bound IDs to legacy
                         // peers lacking CAP_CONTENT_BOUND_MSG_ID (they cannot
@@ -16232,14 +16510,27 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             }
                             for &peer in &legacy_targets {
                                 state.record_ihave_handoff(&v3_ids, peer);
+                                if !state.ihave_target_pending(&non_v3_batch, peer) {
+                                    state.legacy_ihave_owed.remove(&peer);
+                                }
                             }
-                            cb_targets.retain(|peer| state.ihave_target_pending(&batch, *peer));
+                            cb_targets.retain(|peer| {
+                                if state.ihave_target_pending(&batch, *peer) {
+                                    true
+                                } else {
+                                    state.legacy_ihave_owed.remove(peer);
+                                    false
+                                }
+                            });
                             legacy_targets
                                 .retain(|peer| state.ihave_target_pending(&non_v3_batch, *peer));
                             let pushed_cb = !cb_targets.is_empty();
                             let pushed_legacy =
                                 !legacy_targets.is_empty() && !non_v3_batch.is_empty();
                             if !pushed_cb && !pushed_legacy {
+                                for peer in &unsampled_legacy {
+                                    state.record_ihave_handoff(&batch, *peer);
+                                }
                                 if Self::all_ihave_targets_done(state, &batch) {
                                     state.consume_flushed_ihave_batch(&batch);
                                 }
@@ -16253,6 +16544,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                             .is_some_and(|cached| cached.message.local_origin)
                                     });
                                     let full_batch = batch.clone();
+                                    let cb_unsampled = if pushed_legacy {
+                                        Vec::new()
+                                    } else {
+                                        std::mem::take(&mut unsampled_legacy)
+                                    };
                                     work.push(IhaveFlushWork {
                                         topic: *topic_id,
                                         batch: full_batch.clone(),
@@ -16266,7 +16562,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                             union_targets.clone(),
                                             !pushed_legacy,
                                         )),
-                                        unsigned_control: false,
+                                        unsampled_legacy: cb_unsampled,
                                     });
                                 }
                                 if pushed_legacy {
@@ -16286,7 +16582,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                         local_origin,
                                         retained_announce: false,
                                         partition_union: Some((batch, union_targets, true)),
-                                        unsigned_control: false,
+                                        unsampled_legacy,
                                     });
                                 }
                             }
@@ -16294,14 +16590,22 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             // Only meaningful when an advert could have been
                             // byte-deferred or partially handed off across passes.
                             if env.egress_limiter.enforcing() || unregistered {
-                                ihave_targets
-                                    .retain(|peer| state.ihave_target_pending(&batch, *peer));
+                                ihave_targets.retain(|peer| {
+                                    if state.ihave_target_pending(&batch, *peer) {
+                                        true
+                                    } else {
+                                        state.legacy_ihave_owed.remove(peer);
+                                        false
+                                    }
+                                });
                             }
-                            if unregistered
-                                && ihave_targets.is_empty()
-                                && Self::all_ihave_targets_done(state, &batch)
-                            {
-                                state.consume_flushed_ihave_batch(&batch);
+                            if unregistered && ihave_targets.is_empty() {
+                                for peer in &unsampled_legacy {
+                                    state.record_ihave_handoff(&batch, *peer);
+                                }
+                                if Self::all_ihave_targets_done(state, &batch) {
+                                    state.consume_flushed_ihave_batch(&batch);
+                                }
                             } else {
                                 let local_origin = batch.iter().any(|id| {
                                     state
@@ -16319,7 +16623,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     local_origin,
                                     retained_announce: false,
                                     partition_union: None,
-                                    unsigned_control: false,
+                                    unsampled_legacy,
                                 });
                             }
                         }
@@ -16332,14 +16636,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     // v3 IDs even when Wave-2 and legacy targets share a batch.
                     if let Some((batch, targets)) = state.retained_announce_work() {
                         let unregistered = !transport.migration.registered(*topic_id);
-                        let (unsigned_targets, signed_targets): (Vec<PeerId>, Vec<PeerId>) =
-                            if unregistered {
-                                targets
-                                    .into_iter()
-                                    .partition(|peer| transport.supports_unsigned_control_v1(*peer))
-                            } else {
-                                (Vec::new(), targets)
-                            };
                         let has_v3 = unregistered
                             && batch.iter().any(|id| {
                                 state
@@ -16348,75 +16644,29 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     .peek(id)
                                     .is_some_and(|cached| cached.message.header.version == 3)
                             });
-                        for (group, unsigned_control) in
-                            [(unsigned_targets, true), (signed_targets, false)]
-                        {
-                            if group.is_empty() {
-                                continue;
+                        if has_v3 {
+                            let (cb_targets, legacy_targets): (Vec<PeerId>, Vec<PeerId>) = targets
+                                .into_iter()
+                                .partition(|peer| transport.supports_content_bound_msg_id(*peer));
+                            let mut v3_ids = Vec::new();
+                            let mut non_v3_batch = Vec::with_capacity(batch.len());
+                            for &id in &batch {
+                                let is_v3 = state
+                                    .message_cache
+                                    .lru
+                                    .peek(&id)
+                                    .is_some_and(|cached| cached.message.header.version == 3);
+                                if is_v3 {
+                                    v3_ids.push(id);
+                                } else {
+                                    non_v3_batch.push(id);
+                                }
                             }
-                            if has_v3 {
-                                let (cb_targets, legacy_targets): (Vec<PeerId>, Vec<PeerId>) =
-                                    group.into_iter().partition(|peer| {
-                                        transport.supports_content_bound_msg_id(*peer)
-                                    });
-                                let mut v3_ids = Vec::new();
-                                let mut non_v3_batch = Vec::with_capacity(batch.len());
-                                for &id in &batch {
-                                    let is_v3 =
-                                        state.message_cache.lru.peek(&id).is_some_and(|cached| {
-                                            cached.message.header.version == 3
-                                        });
-                                    if is_v3 {
-                                        v3_ids.push(id);
-                                    } else {
-                                        non_v3_batch.push(id);
-                                    }
-                                }
-                                if !legacy_targets.is_empty() {
-                                    state.record_lazy_withheld_advertised(&v3_ids, &legacy_targets);
-                                    state.drop_resolved_retained_announces();
-                                }
-                                if !cb_targets.is_empty() {
-                                    let local_origin = batch.iter().any(|id| {
-                                        state
-                                            .message_cache
-                                            .lru
-                                            .peek(id)
-                                            .is_some_and(|cached| cached.message.local_origin)
-                                    });
-                                    work.push(IhaveFlushWork {
-                                        topic: *topic_id,
-                                        batch: batch.clone(),
-                                        targets: cb_targets,
-                                        late_offer: None,
-                                        kind: MessageKind::IHave,
-                                        local_origin,
-                                        retained_announce: true,
-                                        partition_union: None,
-                                        unsigned_control,
-                                    });
-                                }
-                                if !legacy_targets.is_empty() && !non_v3_batch.is_empty() {
-                                    let local_origin = non_v3_batch.iter().any(|id| {
-                                        state
-                                            .message_cache
-                                            .lru
-                                            .peek(id)
-                                            .is_some_and(|cached| cached.message.local_origin)
-                                    });
-                                    work.push(IhaveFlushWork {
-                                        topic: *topic_id,
-                                        batch: non_v3_batch,
-                                        targets: legacy_targets,
-                                        late_offer: None,
-                                        kind: MessageKind::IHave,
-                                        local_origin,
-                                        retained_announce: true,
-                                        partition_union: None,
-                                        unsigned_control,
-                                    });
-                                }
-                            } else if !batch.is_empty() {
+                            if !legacy_targets.is_empty() {
+                                state.record_lazy_withheld_advertised(&v3_ids, &legacy_targets);
+                                state.drop_resolved_retained_announces();
+                            }
+                            if !cb_targets.is_empty() {
                                 let local_origin = batch.iter().any(|id| {
                                     state
                                         .message_cache
@@ -16424,16 +16674,126 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                         .peek(id)
                                         .is_some_and(|cached| cached.message.local_origin)
                                 });
+                                let (cb_unsigned, cb_signed): (Vec<PeerId>, Vec<PeerId>) =
+                                    cb_targets.into_iter().partition(|peer| {
+                                        transport.supports_unsigned_control_v1(*peer)
+                                    });
+                                if !cb_unsigned.is_empty() {
+                                    work.push(IhaveFlushWork {
+                                        topic: *topic_id,
+                                        batch: batch.clone(),
+                                        targets: cb_unsigned,
+                                        late_offer: None,
+                                        kind: MessageKind::IHave,
+                                        local_origin,
+                                        retained_announce: true,
+                                        partition_union: None,
+                                        unsampled_legacy: Vec::new(),
+                                    });
+                                }
+                                if !cb_signed.is_empty() {
+                                    work.push(IhaveFlushWork {
+                                        topic: *topic_id,
+                                        batch,
+                                        targets: cb_signed,
+                                        late_offer: None,
+                                        kind: MessageKind::IHave,
+                                        local_origin,
+                                        retained_announce: true,
+                                        partition_union: None,
+                                        unsampled_legacy: Vec::new(),
+                                    });
+                                }
+                            }
+                            if !legacy_targets.is_empty() && !non_v3_batch.is_empty() {
+                                let local_origin = non_v3_batch.iter().any(|id| {
+                                    state
+                                        .message_cache
+                                        .lru
+                                        .peek(id)
+                                        .is_some_and(|cached| cached.message.local_origin)
+                                });
+                                let (legacy_unsigned, legacy_signed): (Vec<PeerId>, Vec<PeerId>) =
+                                    legacy_targets.into_iter().partition(|peer| {
+                                        transport.supports_unsigned_control_v1(*peer)
+                                    });
+                                if !legacy_unsigned.is_empty() {
+                                    work.push(IhaveFlushWork {
+                                        topic: *topic_id,
+                                        batch: non_v3_batch.clone(),
+                                        targets: legacy_unsigned,
+                                        late_offer: None,
+                                        kind: MessageKind::IHave,
+                                        local_origin,
+                                        retained_announce: true,
+                                        partition_union: None,
+                                        unsampled_legacy: Vec::new(),
+                                    });
+                                }
+                                if !legacy_signed.is_empty() {
+                                    work.push(IhaveFlushWork {
+                                        topic: *topic_id,
+                                        batch: non_v3_batch,
+                                        targets: legacy_signed,
+                                        late_offer: None,
+                                        kind: MessageKind::IHave,
+                                        local_origin,
+                                        retained_announce: true,
+                                        partition_union: None,
+                                        unsampled_legacy: Vec::new(),
+                                    });
+                                }
+                            }
+                        } else if !batch.is_empty() {
+                            let local_origin = batch.iter().any(|id| {
+                                state
+                                    .message_cache
+                                    .lru
+                                    .peek(id)
+                                    .is_some_and(|cached| cached.message.local_origin)
+                            });
+                            if unregistered {
+                                let (unsigned_targets, signed_targets): (Vec<PeerId>, Vec<PeerId>) =
+                                    targets.into_iter().partition(|peer| {
+                                        transport.supports_unsigned_control_v1(*peer)
+                                    });
+                                if !unsigned_targets.is_empty() {
+                                    work.push(IhaveFlushWork {
+                                        topic: *topic_id,
+                                        batch: batch.clone(),
+                                        targets: unsigned_targets,
+                                        late_offer: None,
+                                        kind: MessageKind::IHave,
+                                        local_origin,
+                                        retained_announce: true,
+                                        partition_union: None,
+                                        unsampled_legacy: Vec::new(),
+                                    });
+                                }
+                                if !signed_targets.is_empty() {
+                                    work.push(IhaveFlushWork {
+                                        topic: *topic_id,
+                                        batch,
+                                        targets: signed_targets,
+                                        late_offer: None,
+                                        kind: MessageKind::IHave,
+                                        local_origin,
+                                        retained_announce: true,
+                                        partition_union: None,
+                                        unsampled_legacy: Vec::new(),
+                                    });
+                                }
+                            } else {
                                 work.push(IhaveFlushWork {
                                     topic: *topic_id,
-                                    batch: batch.clone(),
-                                    targets: group,
+                                    batch,
+                                    targets,
                                     late_offer: None,
                                     kind: MessageKind::IHave,
                                     local_origin,
                                     retained_announce: true,
                                     partition_union: None,
-                                    unsigned_control,
+                                    unsampled_legacy: Vec::new(),
                                 });
                             }
                         }
@@ -16480,7 +16840,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             local_origin: false,
                             retained_announce: false,
                             partition_union: None,
-                            unsigned_control: false,
+                            unsampled_legacy: Vec::new(),
                         });
                     }
 
@@ -16529,8 +16889,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             for (_, topic_id, peer) in late_candidates {
                 let include_v3 = transport.migration.registered(topic_id)
                     || transport.supports_content_bound_msg_id(peer);
-                let unsigned_control = !transport.migration.registered(topic_id)
-                    && transport.supports_unsigned_control_v1(peer);
                 let keys = {
                     let now = Instant::now();
                     let mut guard = topics.write_topic(&topic_id).await;
@@ -16566,7 +16924,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     local_origin: true,
                     retained_announce: false,
                     partition_union: None,
-                    unsigned_control,
+                    unsampled_legacy: Vec::new(),
                 });
             }
             work.append(&mut late_work);
@@ -16590,7 +16948,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             local_origin,
             retained_announce,
             partition_union,
-            unsigned_control,
+            unsampled_legacy,
         } in work
         {
             let is_non_final_cb = matches!(partition_union, Some((_, _, false)));
@@ -16602,51 +16960,30 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
             let intended_targets = ihave_targets.clone();
 
-            let use_unsigned_iwant = kind == MessageKind::IWant
-                && ihave_targets.len() == 1
+            let use_unsigned_control = matches!(kind, MessageKind::IWant | MessageKind::IHave)
                 && !transport.migration.registered(topic_id)
-                && transport.supports_unsigned_control_v1(ihave_targets[0]);
-            let use_unsigned_ihave = kind == MessageKind::IHave
-                && unsigned_control
-                && !transport.migration.registered(topic_id);
-            let mut ihave_targets = ihave_targets;
-            // A target that lost the capability since queuing is retried
-            // signed on a later tick.
-            if use_unsigned_ihave {
-                ihave_targets.retain(|peer| transport.supports_unsigned_control_v1(*peer));
-                if ihave_targets.is_empty() {
-                    continue;
-                }
-            }
-            let use_unsigned_control = use_unsigned_iwant || use_unsigned_ihave;
+                && ihave_targets
+                    .iter()
+                    .all(|peer| transport.supports_unsigned_control_v1(*peer));
 
-            let bytes: Bytes = if use_unsigned_ihave {
+            let bytes: Bytes = if use_unsigned_control {
                 let mut msg_ids = batch.clone();
                 msg_ids.truncate(control_batch::MAX_IDS_PER_CONTROL_OP);
-                match control_batch::encode_control_batch(vec![
-                    control_batch::HopControlOp::IHave {
-                        topic: topic_id,
-                        msg_ids,
-                    },
-                ]) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        warn!(topic = %LogTopicId::from(topic_id), "unsigned IHAVE control batch serialize failed: {e}");
-                        continue;
-                    }
-                }
-            } else if use_unsigned_iwant {
-                let mut msg_ids = batch.clone();
-                msg_ids.truncate(control_batch::MAX_IDS_PER_CONTROL_OP);
-                match control_batch::encode_control_batch(vec![
+                let control_op = if kind == MessageKind::IWant {
                     control_batch::HopControlOp::IWant {
                         topic: topic_id,
                         msg_ids,
-                    },
-                ]) {
+                    }
+                } else {
+                    control_batch::HopControlOp::IHave {
+                        topic: topic_id,
+                        msg_ids,
+                    }
+                };
+                match control_batch::encode_control_batch(vec![control_op]) {
                     Ok(bytes) => bytes,
                     Err(e) => {
-                        warn!(topic = %LogTopicId::from(topic_id), "unsigned IWANT control batch serialize failed: {e}");
+                        warn!(topic = %LogTopicId::from(topic_id), "unsigned control batch serialize failed: {e}");
                         continue;
                     }
                 }
@@ -16701,7 +17038,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 "IHAVE"
             };
             let flush_priority = env.send_path.admission.registry().priority_for(&topic_id);
-            let frames = if use_unsigned_iwant {
+            // Preserve main's unhinted `control_batch` wire encoding for
+            // unsigned IWANT/IHAVE frames emitted by this flusher on
+            // Critical/Bulk topics; signed frames continue through
+            // `wire_bytes_for_peers` (key-cache Ref + negotiated hints).
+            let frames = if use_unsigned_control {
                 HashMap::new()
             } else {
                 transport.wire_bytes_for_peers(&ihave_targets, &bytes, flush_priority)
@@ -16799,7 +17140,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     // #147: keep unsigned control telemetry consistent with
                     // `flush_wave2_control_batches` and direct unsigned sends.
                     let count = claims.attempts().len() as u64;
-                    let wire_len: u64 = claims
+                    let total_wire_bytes: u64 = claims
                         .attempts()
                         .iter()
                         .map(|attempt| frames.get(&attempt.peer).unwrap_or(&bytes).len() as u64)
@@ -16815,7 +17156,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     env.send_path
                         .wave2_stats
                         .unsigned_control_bytes_sent
-                        .fetch_add(wire_len, Ordering::Relaxed);
+                        .fetch_add(total_wire_bytes, Ordering::Relaxed);
                 }
                 let mut send_tasks = SendTaskSet::with_capacity(op, claims.attempts().len());
                 let attempts = claims.attempts().to_vec();
@@ -16906,6 +17247,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         state.record_lazy_withheld_advertised(&batch, &advertised_peers);
                         for peer in advertised_peers {
                             state.record_ihave_handoff(&batch, peer);
+                            state.legacy_ihave_owed.remove(&peer);
                             state.record_stranded_ihave_advertised(&batch, peer);
                         }
                         if is_non_final_cb
@@ -16921,9 +17263,22 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                 }
                                 None => (batch.as_slice(), intended_targets.as_slice(), true),
                             };
+                        if handed_off_count > 0 {
+                            for peer in &unsampled_legacy {
+                                // A peer that finished Wave-2 negotiation
+                                // during the send now belongs to that path.
+                                if !transport.supports_unsigned_control_v1(*peer) {
+                                    state.record_ihave_handoff(consume_batch, *peer);
+                                }
+                            }
+                        }
                         let cb_sibling_incomplete = matches!(partition_union, Some((_, _, true)))
                             && incomplete_cb_partitions.contains(&topic_id);
-                        let wave2_still_pending = !transport.migration.registered(topic_id)
+                        let unregistered = !transport.migration.registered(topic_id);
+                        let is_critical =
+                            env.send_path.admission.registry().priority_for(&topic_id)
+                                == TopicPriority::Critical;
+                        let wave2_still_pending = unregistered
                             && state
                                 .lazy_peers
                                 .iter()
@@ -16934,7 +17289,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     transport.supports_unsigned_control_v1(peer)
                                         && state.ihave_target_pending(consume_batch, peer)
                                 });
+                        let legacy_lazy_deferred = unregistered
+                            && !is_critical
+                            && env.late_rotation.skip_normal_bulk_lazy
+                            && state.lazy_peers.iter().copied().any(|peer| {
+                                !transport.supports_unsigned_control_v1(peer)
+                                    && state.ihave_target_pending(consume_batch, peer)
+                            });
                         let all_handed_off = !wave2_still_pending
+                            && !legacy_lazy_deferred
                             && ((!env.egress_limiter.enforcing()
                                 && is_final_partition
                                 && !cb_sibling_incomplete)
@@ -16953,6 +17316,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             // paths uniformly via the explicit list rather than relying
             // on per-completion release.
             release_bulk_admissions_free(&env.send_path.admission, &bulk_admitted);
+        }
+        if !env.late_rotation.skip_normal_bulk_lazy {
+            env.late_rotation.legacy_lazy_sample_tick =
+                env.late_rotation.legacy_lazy_sample_tick.wrapping_add(1);
         }
         Self::flush_deferred_eager_replies(
             topics,
@@ -18165,7 +18532,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         for peer in peers {
             // New peers enter LAZY first; score-aware maintenance chooses the
             // bounded EAGER subset instead of bulk-promoting the full view.
-            state.add_new_peer_lazy(peer);
+            state.add_new_peer_lazy(peer, now);
             if !known.contains(&peer) {
                 state.queue_late_local_offer(peer, now);
             }
@@ -18259,6 +18626,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .entry(topic)
             .or_insert_with(|| self.new_topic_state());
 
+        let now = Instant::now();
         let connected_set: HashSet<PeerId> = connected.iter().copied().collect();
         let previously_connected: HashSet<_> = state
             .eager_peers
@@ -18289,7 +18657,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         state
             .eager_reply_claims
             .retain(|(peer, _), _| connected_set.contains(peer));
-        let removed_cooling = state.clear_disconnected_peer_cooling(&connected_set);
+        let removed_cooling = state.clear_disconnected_peer_cooling(&connected_set, now);
         for peer in removed_cooling {
             self.stage_stats.clear_peer_suppression(topic, peer);
         }
@@ -18297,9 +18665,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Add new connected peers conservatively as LAZY, then let score-aware
         // degree maintenance decide which peers are worth promoting. This
         // avoids undoing send-side demotion/cooling on every membership refresh.
-        let now = Instant::now();
         for peer in connected_set.iter().copied() {
-            state.add_new_peer_lazy(peer);
+            state.add_new_peer_lazy(peer, now);
             if !previously_connected.contains(&peer) {
                 state.queue_late_local_offer(peer, now);
             }
@@ -35134,8 +35501,9 @@ mod tests {
                 .iter()
                 .next()
                 .expect("degree-two mesh leaves one lazy peer");
-            let mut cooling = PeerCoolingState::new(Instant::now());
-            cooling.suppressed_until = Some(Instant::now() + Duration::from_secs(60));
+            let now = Instant::now();
+            let mut cooling = PeerCoolingState::new(now);
+            cooling.suppressed_until = Some(now + Duration::from_secs(60));
             cooling.timeout_count = 3;
             state.peer_cooling.insert(preferred, cooling);
             preferred
@@ -35420,20 +35788,21 @@ mod tests {
                 .iter()
                 .next()
                 .expect("degree-two mesh leaves one lazy peer");
+            let now = Instant::now();
             state.outstanding_iwants.insert(
                 msg_id,
                 OutstandingIwant {
                     peer: preferred,
-                    requested_at: Instant::now(),
+                    requested_at: now,
                     retry_pending: true,
                     failures: 2,
-                    retry_not_before: Some(Instant::now() + Duration::from_secs(5)),
+                    retry_not_before: Some(now + Duration::from_secs(5)),
                 },
             );
             state.deferred_iwants.push(DeferredIwant {
                 peer: preferred,
                 msg_ids: vec![msg_id],
-                requested_at: Instant::now(),
+                requested_at: now,
             });
             preferred
         };
@@ -38411,14 +38780,15 @@ mod tests {
             state.eager_peers.insert(target);
             // Hand-arm active suppression — the pipeline's post-threshold
             // state, without paying five real per-peer timeouts.
+            let now = Instant::now();
             state.peer_cooling.insert(
                 target,
                 PeerCoolingState {
-                    timeout_window_started: Instant::now(),
+                    timeout_window_started: now,
                     timeout_count: 0,
-                    suppressed_until: Some(Instant::now() + PEER_SUPPRESSION_COOLDOWN),
+                    suppressed_until: Some(now + PEER_SUPPRESSION_COOLDOWN),
                     cooldown: PEER_SUPPRESSION_COOLDOWN,
-                    last_suppressed_at: Some(Instant::now()),
+                    last_suppressed_at: Some(now),
                     last_suppression_timeout_count: PEER_TIMEOUT_THRESHOLD,
                     recovery_probe_in_flight: false,
                     recovery_probe_id: None,
@@ -38615,14 +38985,15 @@ mod tests {
             let mut topics = pubsub.topics.write_topic(&topic).await;
             let state = topics.entry(topic).or_insert_with(TopicState::new);
             state.eager_peers.insert(target);
+            let now = Instant::now();
             state.peer_cooling.insert(
                 target,
                 PeerCoolingState {
-                    timeout_window_started: Instant::now(),
+                    timeout_window_started: now,
                     timeout_count: 0,
-                    suppressed_until: Some(Instant::now() + PEER_SUPPRESSION_COOLDOWN),
+                    suppressed_until: Some(now + PEER_SUPPRESSION_COOLDOWN),
                     cooldown: PEER_SUPPRESSION_COOLDOWN,
-                    last_suppressed_at: Some(Instant::now()),
+                    last_suppressed_at: Some(now),
                     last_suppression_timeout_count: PEER_TIMEOUT_THRESHOLD,
                     recovery_probe_in_flight: false,
                     recovery_probe_id: None,
@@ -39175,8 +39546,8 @@ mod wave1_136_tests {
         state.peer_cooling.clear();
         state.eager_peers.clear();
         state.lazy_peers.extend([p1, p2]);
-        state.prune_backoff.insert(p1, t3 + DUPLICATE_PRUNE_BACKOFF);
-        state.prune_backoff.insert(p2, t3 + DUPLICATE_PRUNE_BACKOFF);
+        state.arm_prune_backoff(p1, t3);
+        state.arm_prune_backoff(p2, t3);
         let (_, rescued) = state.maintain_degree_at(t3 + Duration::from_secs(1));
         assert_eq!(rescued, 1);
         assert_eq!(state.eager_peers.len(), 1);
@@ -41364,9 +41735,7 @@ mod wave1_136_tests {
             let mut guard = host.topics.write_topic(&topic).await;
             let state = guard.get_mut(&topic).expect("topic");
             state.lazy_peers.insert(member.peer_id);
-            state
-                .prune_backoff
-                .insert(member.peer_id, Instant::now() + Duration::from_secs(10));
+            state.arm_prune_backoff(member.peer_id, Instant::now());
         }
 
         // 1. Authenticated Wave-2 NON-MEMBER sending GRAFT(topic, Some(secret_id))

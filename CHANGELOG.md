@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.15] - 2026-12-31
+
+No wire-format, public API, HTTP or CLI API changes versus `0.7.14`. Keeps `ant-quic = "~0.37.3"`.
+
+### Fixed
+
+- **Wave-2 handshake recovery and signed IHAVE reduction** (XX-316 P0 #4, #175, x0x #2468): wakes the key-cache control flusher as soon as a new authenticated session is observed on send or receive, treats verified `Control::Capabilities` as satisfying `Hello` ordering, adds bounded exponential backoff retries (1 s, 2 s, 4 s, 8 s; max 4) for lost `Hello`/`Capabilities` frames and confirmation echoes without spamming legacy peers, and recovers from one-sided session state loss by re-acking and replaying cached local adverts once the peer re-confirms. For remaining non-Wave-2 peers on unregistered Normal/Bulk topics, coalesces signed `IHAVE` flushes to 300 ms, applies `WAVE2_D_LAZY_CAP` sampling (preserving owed targets across retries), skips peers already excluded as sender/advertiser for the entire batch, and preserves unhinted unsigned control-batch encoding for Critical/Bulk retained-announce and late-local-offer `IHAVE`s.
+- **PRUNE backoff survives a reconnect** (XX-316 P1 #8, #177): disconnect cleanup previously deleted a peer's `PRUNE` backoff along with its topic membership, letting a peer that had refused eager traffic be re-promoted as soon as it reconnected. The unserved part of the 10 s backoff (whether set by a wire `PRUNE` or local duplicate demotion) is now parked per topic and peer and resumed when the peer rejoins, forgotten 300 s after the original `PRUNE` regardless of reconnects, and capped at 256 disconnected peers per topic. Send-timeout cooling is still cleared on disconnect.
+
 ## [0.7.14] - 2026-12-30
 
 No wire-format changes versus `0.7.13`. Adds a non-breaking, defaulted `#[doc(hidden)] GossipTransport::peer_rtt` hook (returns `None` by default; implemented on `UdpTransportAdapter` and forwarded by `Arc<T>` and `PolicyTransport<T>`). Keeps `ant-quic = "~0.37.3"`.

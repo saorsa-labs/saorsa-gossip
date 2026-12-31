@@ -42,6 +42,9 @@ mod sticky_prune_tests;
 pub mod timing;
 #[cfg(test)]
 mod topic_memory_tests;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod topic_peer_filter_tests;
 
 pub use key_cache::KeyCacheSnapshot;
 pub use single_sig::{InnerSignatureValidator, InnerVerdict, SingleSigStatsSnapshot};
@@ -263,6 +266,10 @@ const PRUNE_MEMORY_TTL: Duration = Duration::from_secs(300);
 
 /// Per-topic bound on disconnected peers with a remembered PRUNE backoff.
 const MAX_PARKED_PRUNES_PER_TOPIC: usize = 256;
+
+const MAX_PEER_FILTER_PRUNE_PEERS: usize = 1024;
+const MAX_PEER_FILTER_PRUNE_TOPICS_PER_PEER: usize = 256;
+const MAX_PEER_FILTER_PRUNES_PER_PEER_PER_WINDOW: usize = 64;
 
 /// Per-peer budget for an EAGER republish / IHAVE flush send.
 ///
@@ -977,6 +984,10 @@ struct Wave2Stats {
     v3_policy_rejected: AtomicU64,
     v3_egress_skipped_legacy: AtomicU64,
     duplicate_rate_limited: AtomicU64,
+    peer_filter_inbound_dropped: AtomicU64,
+    peer_filter_outbound_blocked: AtomicU64,
+    peer_filter_prune_sent: AtomicU64,
+    peer_filter_evicted: AtomicU64,
 }
 
 /// JSON-friendly snapshot of Wave 2 (#137) protocol counters.
@@ -1031,6 +1042,14 @@ pub struct Wave2StatsSnapshot {
     pub v3_egress_skipped_legacy: u64,
     /// Duplicate EAGER frames silently ignored due to per-sender duplicate rate limiting.
     pub duplicate_rate_limited: u64,
+    /// Inbound frames or control operations dropped by the per-topic peer filter.
+    pub peer_filter_inbound_dropped: u64,
+    /// Outbound sends or batch operations blocked by the per-topic peer filter.
+    pub peer_filter_outbound_blocked: u64,
+    /// Wire `PRUNE` ops sent in response to EAGER frames from peer-filter-refused peers.
+    pub peer_filter_prune_sent: u64,
+    /// Peers evicted by `reapply_topic_peer_filter`.
+    pub peer_filter_evicted: u64,
 }
 
 impl Wave2Stats {
@@ -1074,6 +1093,10 @@ impl Wave2Stats {
             v3_policy_rejected: self.v3_policy_rejected.load(Ordering::Relaxed),
             v3_egress_skipped_legacy: self.v3_egress_skipped_legacy.load(Ordering::Relaxed),
             duplicate_rate_limited: self.duplicate_rate_limited.load(Ordering::Relaxed),
+            peer_filter_inbound_dropped: self.peer_filter_inbound_dropped.load(Ordering::Relaxed),
+            peer_filter_outbound_blocked: self.peer_filter_outbound_blocked.load(Ordering::Relaxed),
+            peer_filter_prune_sent: self.peer_filter_prune_sent.load(Ordering::Relaxed),
+            peer_filter_evicted: self.peer_filter_evicted.load(Ordering::Relaxed),
         }
     }
 }
@@ -1769,6 +1792,9 @@ enum PeerSendOutcome {
     /// concurrency policy deferred the work. Recovery callers must not mark
     /// cached data served on this outcome.
     Deferred,
+    /// No transport attempt was made because the installed [`TopicPeerFilter`]
+    /// refused `(topic, peer)`. Must not poison peer cooling or count as sent.
+    Filtered,
 }
 
 #[derive(Clone, Copy)]
@@ -2321,6 +2347,7 @@ struct SendPathContext {
     /// background IHAVE/IWANT flush path so deferred unsigned IWANT retries
     /// increment the same counters as direct unsigned control sends.
     wave2_stats: Arc<Wave2Stats>,
+    topic_peer_filter: Arc<StdRwLock<Option<TopicPeerFilter>>>,
 }
 
 struct PeerSendRequest {
@@ -2338,6 +2365,8 @@ struct FanoutSendContext<'a, T: GossipTransport + 'static> {
     egress_limiter: &'a Arc<egress::LeafEgressLimiter>,
     stage_stats: &'a Arc<PubSubStageStats>,
     rtt_tracker: &'a Arc<PerPeerRttTracker>,
+    wave2_stats: &'a Arc<Wave2Stats>,
+    topic_peer_filter: &'a Arc<StdRwLock<Option<TopicPeerFilter>>>,
     topic: TopicId,
     stream_type: GossipStreamType,
     op: &'static str,
@@ -2664,6 +2693,7 @@ impl SendTaskSet {
                     sent.push(PeerSendCompletion { attempt, observed });
                 }
                 Ok(Ok(PeerSendOutcome::NotConnected)) => not_connected.push(attempt),
+                Ok(Ok(PeerSendOutcome::Filtered)) => {}
                 Ok(Ok(PeerSendOutcome::TimedOut | PeerSendOutcome::Deferred) | Err(_)) => {
                     timed_out.push(attempt)
                 }
@@ -8493,6 +8523,106 @@ type FanoutSendFuture<'a> =
 /// Per-topic inbound acceptance filter for multi-topic Wave 2 unsigned control batches.
 pub type InboundTopicFilter = Arc<dyn Fn(&TopicId) -> bool + Send + Sync>;
 
+/// Per-topic, per-peer admission filter. Returning `true` admits `(topic, peer)`.
+///
+/// The filter may run under topic locks as well as at ingress and egress, so it
+/// must not block, await, or call back into `saorsa-gossip`.
+pub type TopicPeerFilter = Arc<dyn Fn(&TopicId, &PeerId) -> bool + Send + Sync>;
+
+fn topic_peer_filter_handle(slot: &StdRwLock<Option<TopicPeerFilter>>) -> Option<TopicPeerFilter> {
+    slot.read().ok().and_then(|guard| guard.as_ref().cloned())
+}
+
+fn topic_peer_admitted(
+    slot: &StdRwLock<Option<TopicPeerFilter>>,
+    topic: &TopicId,
+    peer: &PeerId,
+) -> bool {
+    if *topic == key_cache::control_topic() {
+        return true;
+    }
+    let Some(filter) = topic_peer_filter_handle(slot) else {
+        return true;
+    };
+    filter(topic, peer)
+}
+
+#[derive(Default)]
+struct PeerFilterPruneLimiter {
+    peers: HashMap<PeerId, PeerFilterPrunePeerState>,
+}
+
+struct PeerFilterPrunePeerState {
+    window_start: Instant,
+    window_count: usize,
+    last_prune: Instant,
+    by_topic: HashMap<TopicId, Instant>,
+}
+
+impl PeerFilterPruneLimiter {
+    fn claim(&mut self, topic: TopicId, peer: PeerId, now: Instant) -> bool {
+        let window = DUPLICATE_PRUNE_BACKOFF;
+        if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_PEER_FILTER_PRUNE_PEERS {
+            self.peers
+                .retain(|_, state| now.saturating_duration_since(state.last_prune) < window);
+            if self.peers.len() >= MAX_PEER_FILTER_PRUNE_PEERS {
+                let oldest = self
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_prune)
+                    .map(|(peer, _)| *peer);
+                if let Some(oldest) = oldest {
+                    self.peers.remove(&oldest);
+                }
+            }
+        }
+        let state = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerFilterPrunePeerState {
+                window_start: now,
+                window_count: 0,
+                last_prune: now,
+                by_topic: HashMap::new(),
+            });
+        if now.saturating_duration_since(state.window_start) >= window {
+            state.window_start = now;
+            state.window_count = 0;
+        }
+        if state
+            .by_topic
+            .get(&topic)
+            .is_some_and(|stamp| now.saturating_duration_since(*stamp) < window)
+        {
+            return false;
+        }
+        if state.window_count >= MAX_PEER_FILTER_PRUNES_PER_PEER_PER_WINDOW {
+            return false;
+        }
+        if !state.by_topic.contains_key(&topic)
+            && state.by_topic.len() >= MAX_PEER_FILTER_PRUNE_TOPICS_PER_PEER
+        {
+            state
+                .by_topic
+                .retain(|_, stamp| now.saturating_duration_since(*stamp) < window);
+            if state.by_topic.len() >= MAX_PEER_FILTER_PRUNE_TOPICS_PER_PEER {
+                let oldest = state
+                    .by_topic
+                    .iter()
+                    .min_by_key(|(_, stamp)| **stamp)
+                    .map(|(topic, _)| *topic);
+                if let Some(oldest) = oldest {
+                    state.by_topic.remove(&oldest);
+                }
+            }
+        }
+        state.by_topic.insert(topic, now);
+        state.window_count = state.window_count.saturating_add(1);
+        state.last_prune = now;
+        true
+    }
+}
+
 /// Plumtree pub/sub implementation
 pub struct PlumtreePubSub<T: GossipTransport + 'static> {
     /// Per-topic state — sharded (issue #27) to eliminate the single
@@ -8582,6 +8712,8 @@ pub struct PlumtreePubSub<T: GossipTransport + 'static> {
     /// frames so Leaf consumers can reject unsubscribed topics cleanly without
     /// creating phantom `TopicState` entries.
     inbound_topic_filter: Arc<StdRwLock<Option<InboundTopicFilter>>>,
+    topic_peer_filter: Arc<StdRwLock<Option<TopicPeerFilter>>>,
+    peer_filter_prune_limiter: Arc<Mutex<PeerFilterPruneLimiter>>,
     /// Wave 2 (#137): immediate wake signal for `Critical`-priority topic
     /// `IHAVE`s (`<= 25 ms` under A06) so revocation digests never wait for a
     /// coarse timer tick.
@@ -8932,6 +9064,224 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
     }
 
+    /// Install or clear the per-topic, per-peer admission filter.
+    pub fn set_topic_peer_filter(&self, filter: Option<TopicPeerFilter>) {
+        if let Ok(mut guard) = self.topic_peer_filter.write() {
+            *guard = filter;
+        }
+    }
+
+    /// Evict peers the installed [`TopicPeerFilter`] no longer admits for `topic`.
+    /// Returns the number of distinct peers evicted. Newly admitted peers are
+    /// added through the caller's normal peer refresh.
+    pub async fn reapply_topic_peer_filter(&self, topic: TopicId) -> usize {
+        if topic == key_cache::control_topic() {
+            return 0;
+        }
+        let Some(filter) = topic_peer_filter_handle(&self.topic_peer_filter) else {
+            return 0;
+        };
+        let mut topics = self.topics.write_topic(&topic).await;
+        let Some(state) = topics.get_mut(&topic) else {
+            return 0;
+        };
+        let now = Instant::now();
+        let admitted = |peer: &PeerId| filter(&topic, peer);
+        let mut evicted_peers: HashSet<PeerId> = HashSet::new();
+
+        state.eager_peers.retain(|peer| {
+            if admitted(peer) {
+                true
+            } else {
+                evicted_peers.insert(*peer);
+                false
+            }
+        });
+        state.lazy_peers.retain(|peer| {
+            if admitted(peer) {
+                true
+            } else {
+                evicted_peers.insert(*peer);
+                false
+            }
+        });
+        state.legacy_ihave_owed.retain(|peer| {
+            if admitted(peer) {
+                true
+            } else {
+                evicted_peers.insert(*peer);
+                false
+            }
+        });
+        state.preferred_eager_peers.retain(|peer| {
+            if admitted(peer) {
+                true
+            } else {
+                evicted_peers.insert(*peer);
+                false
+            }
+        });
+        state.refresh_preferred_eager_ceiling();
+        state.late_local_offers.retain(|peer, _| {
+            if admitted(peer) {
+                true
+            } else {
+                evicted_peers.insert(*peer);
+                false
+            }
+        });
+        state.outstanding_iwants.retain(|_, entry| {
+            if admitted(&entry.peer) {
+                true
+            } else {
+                evicted_peers.insert(entry.peer);
+                false
+            }
+        });
+        state.deferred_iwants.retain(|entry| {
+            if admitted(&entry.peer) {
+                true
+            } else {
+                evicted_peers.insert(entry.peer);
+                false
+            }
+        });
+        state.deferred_eager_replies.retain(|entry| {
+            if admitted(&entry.peer) {
+                true
+            } else {
+                evicted_peers.insert(entry.peer);
+                false
+            }
+        });
+        state.eager_reply_claims.retain(|(peer, _), _| {
+            if admitted(peer) {
+                true
+            } else {
+                evicted_peers.insert(*peer);
+                false
+            }
+        });
+        for entry in &mut state.stranded_ihave {
+            entry.targets.retain(|peer| {
+                if admitted(peer) {
+                    true
+                } else {
+                    evicted_peers.insert(*peer);
+                    false
+                }
+            });
+        }
+        state.lazy_withheld.retain_mut(|entry| {
+            entry.targets.retain(|peer| {
+                if admitted(peer) {
+                    true
+                } else {
+                    evicted_peers.insert(*peer);
+                    false
+                }
+            });
+            !entry.targets.is_empty() || entry.cold_relay
+        });
+
+        let mut dropped_graft_timers: usize = 0;
+        state.pending_graft_timers.retain(|_, timer| {
+            timer.fallback_peers.retain(|(peer, _)| {
+                if admitted(peer) {
+                    true
+                } else {
+                    evicted_peers.insert(*peer);
+                    false
+                }
+            });
+            if timer
+                .reply_window
+                .as_ref()
+                .is_some_and(|window| !admitted(&window.peer))
+            {
+                timer.reply_window = None;
+                if timer.attempted_primary {
+                    timer.deadline = timer.deadline.min(now);
+                }
+            }
+            if admitted(&timer.current_peer) {
+                return true;
+            }
+            evicted_peers.insert(timer.current_peer);
+            if let Some((next_peer, next_delay)) = timer.fallback_peers.pop_front() {
+                timer.current_peer = next_peer;
+                timer.current_delay = next_delay;
+                if !timer.attempted_primary {
+                    timer.deadline = now + next_delay;
+                } else if timer.reply_window.is_none() {
+                    timer.deadline = timer.deadline.min(now);
+                }
+                true
+            } else {
+                dropped_graft_timers = dropped_graft_timers.saturating_add(1);
+                false
+            }
+        });
+        Self::decrement_graft_timers_pending(
+            &self.wave2_graft_timers_pending,
+            dropped_graft_timers,
+        );
+
+        let (pruned, grafted) = state.maintain_degree_at(now);
+        if pruned > 0 {
+            self.stage_stats.record_prunes(pruned);
+        }
+        if grafted > 0 {
+            self.stage_stats.record_grafts(grafted);
+        }
+
+        let evicted = evicted_peers.len();
+        if evicted > 0 {
+            self.wave2_stats
+                .peer_filter_evicted
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+        }
+        evicted
+    }
+
+    fn is_topic_peer_admitted(&self, topic: &TopicId, peer: &PeerId) -> bool {
+        topic_peer_admitted(&self.topic_peer_filter, topic, peer)
+    }
+
+    fn record_peer_filter_inbound_drop(&self) {
+        self.wave2_stats
+            .peer_filter_inbound_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_peer_filter_outbound_blocked(&self) {
+        self.wave2_stats
+            .peer_filter_outbound_blocked
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn claim_peer_filter_prune_slot(&self, topic: TopicId, peer: PeerId, now: Instant) -> bool {
+        self.peer_filter_prune_limiter
+            .lock()
+            .is_ok_and(|mut limiter| limiter.claim(topic, peer, now))
+    }
+
+    async fn prune_peer_filter_sender_at(&self, topic: TopicId, peer: PeerId, now: Instant) {
+        if self.transport.migration.registered(topic)
+            || !self.peer_supports_cap(peer, key_cache::CAP_WIRE_PRUNE_GRAFT)
+        {
+            return;
+        }
+        if !self.claim_peer_filter_prune_slot(topic, peer, now) {
+            return;
+        }
+        if self.send_wire_prune_if_capable(topic, peer).await {
+            self.wave2_stats
+                .peer_filter_prune_sent
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn inbound_topic_accepted(&self, topic: &TopicId) -> bool {
         self.inbound_topic_filter
             .read()
@@ -9232,6 +9582,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let mut shards = self.topics.write_all().await;
         for (topic, state) in shards.iter_mut().flat_map(|shard| shard.iter_mut()) {
             if self.transport.migration.registered(*topic)
+                || !self.is_topic_peer_admitted(topic, &peer)
                 || !(state.eager_peers.contains(&peer) || state.lazy_peers.contains(&peer))
             {
                 continue;
@@ -9330,6 +9681,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             message.header.kind == MessageKind::IWant,
             "local-origin entry point requires IWANT"
         );
+        if !self.is_topic_peer_admitted(&message.header.topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(false);
+        }
         self.stage_stats.record_message_kind(MessageKind::IWant);
         anyhow::ensure!(
             self.verify_message_signature(&message),
@@ -9434,6 +9789,16 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             return self
                 .handle_unsigned_control_batch(from, session, batch)
                 .await;
+        }
+        if let Ok((header, false)) = key_cache::inspect_header(&data) {
+            if !self.is_topic_peer_admitted(&header.topic, &from) {
+                self.record_peer_filter_inbound_drop();
+                if header.kind == MessageKind::Eager {
+                    self.prune_peer_filter_sender_at(header.topic, from, Instant::now())
+                        .await;
+                }
+                return Ok(());
+            }
         }
         // Bound registered migration frames before allocating their envelopes.
         if let Ok((header, _)) = postcard::take_from_bytes::<MessageHeader>(&data) {
@@ -9560,6 +9925,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
         let topic_id = message.header.topic;
         let msg_kind = message.header.kind;
+        if !self.is_topic_peer_admitted(&topic_id, &from) {
+            self.record_peer_filter_inbound_drop();
+            if msg_kind == MessageKind::Eager {
+                self.prune_peer_filter_sender_at(topic_id, from, Instant::now())
+                    .await;
+            }
+            return Ok(());
+        }
         self.stage_stats.record_message_kind(msg_kind);
 
         debug!(
@@ -9962,6 +10335,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             wave2_stats: Arc::new(Wave2Stats::default()),
             content_bound_policy: StdRwLock::new(ContentBoundMsgIdPolicy::AcceptOnly),
             inbound_topic_filter: Arc::new(StdRwLock::new(None)),
+            topic_peer_filter: Arc::new(StdRwLock::new(None)),
+            peer_filter_prune_limiter: Arc::new(Mutex::new(PeerFilterPruneLimiter::default())),
             critical_flush_notify: Arc::new(tokio::sync::Notify::new()),
             key_cache_control_notify,
             confirmed_wave2_sessions,
@@ -9995,6 +10370,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             peer_health_oracle: Arc::clone(&self.peer_health_oracle),
             admission: Arc::clone(&self.admission),
             wave2_stats: Arc::clone(&self.wave2_stats),
+            topic_peer_filter: Arc::clone(&self.topic_peer_filter),
         }
     }
 
@@ -10663,6 +11039,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         egress_limiter: Arc<egress::LeafEgressLimiter>,
         stage_stats: Arc<PubSubStageStats>,
         rtt_tracker: Arc<PerPeerRttTracker>,
+        wave2_stats: Arc<Wave2Stats>,
+        topic_peer_filter: Arc<StdRwLock<Option<TopicPeerFilter>>>,
         request: PeerSendRequest,
     ) -> Result<PeerSendOutcome> {
         let PeerSendRequest {
@@ -10674,6 +11052,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             op,
             send_timeout,
         } = request;
+        if op != "PRUNE" && !topic_peer_admitted(&topic_peer_filter, &topic, &peer) {
+            wave2_stats
+                .peer_filter_outbound_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(PeerSendOutcome::Filtered);
+        }
         let reservation_key = if egress_limiter.enabled() || reservation.is_some() {
             Some(Self::recovery_intent_key(topic, peer, op, &bytes))
         } else {
@@ -10807,6 +11191,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         op: &'static str,
         origin: BoundedSendOrigin,
     ) -> (Result<PeerSendOutcome>, FanoutPeerStage) {
+        if op != "PRUNE" && !self.is_topic_peer_admitted(&topic, &peer) {
+            self.record_peer_filter_outbound_blocked();
+            return (Ok(PeerSendOutcome::Filtered), FanoutPeerStage::Attempted);
+        }
         let local_origin = origin.local;
         let operation_started = time::Instant::now();
         let operation_budget = self
@@ -11037,6 +11425,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let egress_limiter = Arc::clone(&self.egress_limiter);
         let stage_stats = Arc::clone(&self.stage_stats);
         let rtt_tracker = Arc::clone(&self.peer_rtt_tracker);
+        let wave2_stats = Arc::clone(&self.wave2_stats);
+        let topic_peer_filter = Arc::clone(&self.topic_peer_filter);
         let handle = AbortOnDropSendHandle::new(tokio::spawn(async move {
             let mut permit = permit;
             // X0X-0074d: for Critical, wait FIFO for the peer's in-flight slot
@@ -11055,6 +11445,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 egress_limiter,
                 stage_stats,
                 rtt_tracker,
+                wave2_stats,
+                topic_peer_filter,
                 PeerSendRequest {
                     reservation,
                     topic,
@@ -11128,6 +11520,16 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     )
                     .await;
                 Ok(PeerSendOutcome::Deferred)
+            }
+            Ok(Ok(PeerSendOutcome::Filtered)) => {
+                claims
+                    .record_results_for(
+                        None,
+                        EagerReplyOutcome::Failed,
+                        booked(Vec::new(), Vec::new(), Vec::new()),
+                    )
+                    .await;
+                Ok(PeerSendOutcome::Filtered)
             }
             Ok(Err(e)) => {
                 let timed_out = recovery_probe_timeout(attempt);
@@ -11635,6 +12037,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             peer_health_oracle,
             admission: Arc::new(admission::AdmissionControl::new()),
             wave2_stats: Arc::new(Wave2Stats::default()),
+            topic_peer_filter: Arc::new(StdRwLock::new(None)),
         };
         let sent = sent
             .into_iter()
@@ -11677,6 +12080,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             egress_limiter,
             stage_stats,
             rtt_tracker,
+            wave2_stats,
+            topic_peer_filter,
             topic,
             stream_type,
             op,
@@ -11690,6 +12095,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let bytes = frames.get(&attempt.peer).unwrap_or(fallback).clone();
             let stage_stats = Arc::clone(stage_stats);
             let rtt_tracker = Arc::clone(rtt_tracker);
+            let wave2_stats = Arc::clone(wave2_stats);
+            let topic_peer_filter = Arc::clone(topic_peer_filter);
             let reservation = reservations.remove(&attempt.peer);
             let handle = tokio::spawn(async move {
                 let mut permit = permit;
@@ -11704,6 +12111,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     egress_limiter,
                     stage_stats,
                     rtt_tracker,
+                    wave2_stats,
+                    topic_peer_filter,
                     PeerSendRequest {
                         reservation,
                         topic,
@@ -11774,6 +12183,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Leaf byte admission precedes all existing peer/transport admission.
         // Data never waits or retains another payload copy: denied EAGER peers
         // are placed on the existing direct-IHAVE lazy recovery path.
+        let mut peers = peers;
+        if op != "PRUNE" {
+            let before = peers.len();
+            peers.retain(|peer| self.is_topic_peer_admitted(&topic, peer));
+            let blocked = before.saturating_sub(peers.len());
+            if blocked > 0 {
+                self.wave2_stats
+                    .peer_filter_outbound_blocked
+                    .fetch_add(blocked as u64, Ordering::Relaxed);
+            }
+        }
         let candidates = peers.len();
         let mut reservations = HashMap::new();
         let priority = self.admission.registry().priority_for(&topic);
@@ -11850,6 +12270,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     ) => {
                         attempted.push(peer);
                     }
+                    (_, (Ok(PeerSendOutcome::Filtered), FanoutPeerStage::Attempted)) => {}
                     (peer, (_, FanoutPeerStage::ByteRejected)) => {
                         byte_rejected += 1;
                         deferred.push(peer);
@@ -12130,6 +12551,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 egress_limiter: &self.egress_limiter,
                 stage_stats: &self.stage_stats,
                 rtt_tracker: &self.peer_rtt_tracker,
+                wave2_stats: &self.wave2_stats,
+                topic_peer_filter: &self.topic_peer_filter,
                 topic,
                 stream_type,
                 op,
@@ -12639,6 +13062,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         );
         let targeted = async {
             let (peer, deadline) = target?;
+            if !self.is_topic_peer_admitted(&topic, &peer) {
+                self.record_peer_filter_outbound_blocked();
+                return Some(TargetedPublishOutcome::Failed);
+            }
             if publish_v3 && !self.peer_can_receive_v3_header(peer) {
                 self.wave2_stats
                     .v3_egress_skipped_legacy
@@ -12663,6 +13090,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 Ok(Ok(PeerSendOutcome::Sent { .. })) => TargetedPublishOutcome::Sent,
                 Ok(Ok(PeerSendOutcome::NotConnected)) => TargetedPublishOutcome::NotConnected,
                 Ok(Ok(PeerSendOutcome::Deferred)) => TargetedPublishOutcome::Deferred,
+                Ok(Ok(PeerSendOutcome::Filtered)) => TargetedPublishOutcome::Failed,
                 Ok(Ok(PeerSendOutcome::TimedOut)) | Err(_) => TargetedPublishOutcome::TimedOut,
                 Ok(Err(_)) => TargetedPublishOutcome::Failed,
             })
@@ -12838,6 +13266,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
         };
         self.record_stage(PubSubStage::Decode, decode_started);
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            self.prune_peer_filter_sender_at(topic, from, Instant::now())
+                .await;
+            return Ok(());
+        }
         let validator = (self
             .peer_can_accept_cap_session(session, key_cache::SINGLE_SIG_SESSION_CAPS)
             && !self.transport.migration.registered(topic))
@@ -12886,6 +13320,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             message.header.topic == topic && message.header.kind == MessageKind::Eager,
             "EAGER header mismatch"
         );
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            self.prune_peer_filter_sender_at(topic, from, Instant::now())
+                .await;
+            return Ok(());
+        }
         // Wave 2 (#137, P2c): enforce content-bound `msg_id` derivation on
         // `MessageHeader` v3 BEFORE touching any cache or spending ML-DSA CPU.
         let is_v3 = message.header.version == 3;
@@ -13403,7 +13843,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Unknown senders enter LAZY first. Score-aware maintenance decides
         // whether they are needed in the bounded EAGER mesh.
         let now = Instant::now();
-        if state.add_new_peer_lazy(from, now) {
+        if self.is_topic_peer_admitted(&topic, &from) && state.add_new_peer_lazy(from, now) {
             debug!(peer_id = %from, topic = ?topic, "Added sender to lazy_peers");
             let (pruned, grafted) = state.maintain_degree_at(now);
             if pruned > 0 {
@@ -13627,6 +14067,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         msg_ids: Vec<MessageIdType>,
         now: Instant,
     ) -> Result<()> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(());
+        }
         if !self.inbound_topic_accepted(&topic) {
             return Ok(());
         }
@@ -13858,6 +14302,20 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         }
                     }
                 }
+                Ok(PeerSendOutcome::Filtered) => {
+                    let mut topics = self.topics.write_topic(&topic).await;
+                    if let Some(state) = topics.get_mut(&topic) {
+                        for msg_id in &requested {
+                            if state
+                                .outstanding_iwants
+                                .get(msg_id)
+                                .is_some_and(|entry| entry.peer == from)
+                            {
+                                state.outstanding_iwants.remove(msg_id);
+                            }
+                        }
+                    }
+                }
                 Ok(PeerSendOutcome::TimedOut | PeerSendOutcome::NotConnected) | Err(_) => {
                     // No IWANT reached the peer. Intended semantics (S5,
                     // reviews r2/r3): the claim is KEPT for the failing
@@ -13925,6 +14383,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         msg_ids: Vec<MessageIdType>,
         local_origin_only: bool,
     ) -> Result<bool> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(false);
+        }
         let lock_started = Instant::now();
         let mut topics = self.topics.write_topic(&topic).await;
         self.record_stage(PubSubStage::DedupeLockAcquire, lock_started);
@@ -13983,7 +14445,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             // GRAFT only when bounded score-aware maintenance chooses the
             // requester; an IWANT burst must not bypass mesh degree caps.
             let now = Instant::now();
-            state.add_new_peer_lazy(from, now);
+            if self.is_topic_peer_admitted(&topic, &from) {
+                state.add_new_peer_lazy(from, now);
+            }
             let (pruned, grafted) = state.maintain_degree_at(now);
             if pruned > 0 {
                 self.stage_stats.record_prunes(pruned);
@@ -14139,7 +14603,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         Ok(match send_result? {
             PeerSendOutcome::Sent { .. } => EagerReplyOutcome::Sent,
             PeerSendOutcome::Deferred => EagerReplyOutcome::Deferred,
-            PeerSendOutcome::TimedOut | PeerSendOutcome::NotConnected => EagerReplyOutcome::Failed,
+            PeerSendOutcome::TimedOut
+            | PeerSendOutcome::NotConnected
+            | PeerSendOutcome::Filtered => EagerReplyOutcome::Failed,
         })
     }
     /// Handle incoming anti-entropy message
@@ -14164,6 +14630,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         message: GossipMessage,
         session: Option<saorsa_gossip_transport::AuthenticatedSession>,
     ) -> Result<()> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(());
+        }
         if !self.verify_message_signature(&message) {
             warn!(peer_id = %LogPeerId::from(from), "Anti-entropy: invalid signature, dropping");
             return Err(anyhow!("Invalid signature on anti-entropy message"));
@@ -14200,6 +14670,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         topic: TopicId,
         ae_payload: AntiEntropyPayload,
     ) -> Result<()> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(());
+        }
         match ae_payload {
             AntiEntropyPayload::Digest { msg_ids } => {
                 debug!(
@@ -14518,6 +14992,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
         for op in batch.ops {
             let topic = op.topic();
+            if !self.is_topic_peer_admitted(&topic, &from) {
+                self.record_peer_filter_inbound_drop();
+                continue;
+            }
             if !self.inbound_topic_accepted(&topic) {
                 continue;
             }
@@ -14602,6 +15080,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
     /// Wave 2 (#137): handle an authenticated 1-hop wire `PRUNE(topic)`.
     async fn handle_prune_admitted(&self, from: PeerId, topic: TopicId) -> Result<()> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(());
+        }
         self.wave2_stats
             .wire_prune_received
             .fetch_add(1, Ordering::Relaxed);
@@ -14638,6 +15120,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         topic: TopicId,
         msg_id: Option<MessageIdType>,
     ) -> Result<()> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(());
+        }
         self.wave2_stats
             .wire_graft_received
             .fetch_add(1, Ordering::Relaxed);
@@ -14712,6 +15198,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         topic: TopicId,
         msg_ids: Vec<MessageIdType>,
     ) -> Result<()> {
+        if !self.is_topic_peer_admitted(&topic, &from) {
+            self.record_peer_filter_inbound_drop();
+            return Ok(());
+        }
         self.wave2_stats
             .idontwant_received
             .fetch_add(1, Ordering::Relaxed);
@@ -14741,11 +15231,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     /// Wave 2 (#137): emit wire `PRUNE(topic)` to `peer` if `peer` negotiated
     /// `CAP_WIRE_PRUNE_GRAFT` (unsigned batch when `CAP_UNSIGNED_CONTROL_V1`
     /// is also negotiated; signed `MessageKind::Prune` otherwise).
-    async fn send_wire_prune_if_capable(&self, topic: TopicId, peer: PeerId) {
+    async fn send_wire_prune_if_capable(&self, topic: TopicId, peer: PeerId) -> bool {
         if self.transport.migration.registered(topic)
             || !self.peer_supports_cap(peer, key_cache::CAP_WIRE_PRUNE_GRAFT)
         {
-            return;
+            return false;
         }
         let wire = if self.peer_supports_cap(peer, key_cache::CAP_UNSIGNED_CONTROL_V1) {
             let Ok(bytes) =
@@ -14753,7 +15243,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     topic,
                 }])
             else {
-                return;
+                return false;
             };
             self.wave2_stats
                 .unsigned_control_batches_sent
@@ -14777,18 +15267,27 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             };
             match postcard::to_stdvec(&msg) {
                 Ok(bytes) => bytes.into(),
-                Err(_) => return,
+                Err(_) => return false,
             }
         };
-        if self
-            .send_to_peer_bounded(topic, peer, GossipStreamType::PubSub, wire, "PRUNE")
-            .await
-            .is_ok()
-        {
+        let sent = matches!(
+            self.send_to_peer_bounded_outcome(
+                topic,
+                peer,
+                GossipStreamType::PubSub,
+                wire,
+                "PRUNE",
+                false,
+            )
+            .await,
+            Ok(PeerSendOutcome::Sent { .. })
+        );
+        if sent {
             self.wave2_stats
                 .wire_prune_sent
                 .fetch_add(1, Ordering::Relaxed);
         }
+        sent
     }
 
     /// Wave 2 (#137): emit wire `IDONTWANT(topic, [msg_id])` to eager mesh
@@ -14811,6 +15310,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let mut signed_wire: Option<Bytes> = None;
         let priority = self.admission.registry().priority_for(&topic);
         for peer in peers {
+            if !self.is_topic_peer_admitted(&topic, &peer) {
+                self.record_peer_filter_outbound_blocked();
+                continue;
+            }
             if !self.peer_supports_cap(peer, key_cache::CAP_IDONTWANT) {
                 continue;
             }
@@ -14875,6 +15378,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let stage_stats = Arc::clone(&self.stage_stats);
             let wave2_stats = Arc::clone(&self.wave2_stats);
             let rtt_tracker = Arc::clone(&self.peer_rtt_tracker);
+            let topic_peer_filter = Arc::clone(&self.topic_peer_filter);
             let wire = transport.wire_bytes_for_peer(peer, &wire, priority);
             let (mut reserved, _) = Self::reserve_recovery_targets(
                 &egress_limiter,
@@ -14896,6 +15400,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     egress_limiter,
                     stage_stats,
                     rtt_tracker,
+                    Arc::clone(&wave2_stats),
+                    topic_peer_filter,
                     PeerSendRequest {
                         reservation,
                         topic,
@@ -14934,6 +15440,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     ) -> Option<PeerSendOutcome> {
         if transport.migration.registered(topic) {
             return None;
+        }
+        if !topic_peer_admitted(&send_path.topic_peer_filter, &topic, &peer) {
+            wave2_stats
+                .peer_filter_outbound_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return Some(PeerSendOutcome::Filtered);
         }
         let session = transport.authenticated_session(peer)?;
         let (supports_graft, supports_unsigned) = match key_cache.lock() {
@@ -15010,6 +15522,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             Arc::clone(egress_limiter),
             Arc::clone(stage_stats),
             Arc::clone(&send_path.rtt_tracker),
+            Arc::clone(wave2_stats),
+            Arc::clone(&send_path.topic_peer_filter),
             PeerSendRequest {
                 reservation,
                 topic,
@@ -15628,6 +16142,18 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     remaining_graft_timers =
                         remaining_graft_timers.saturating_add(state.pending_graft_timers.len());
                     for (peer, msg_id, is_fallback, has_more_fallbacks, retry_count) in fired {
+                        if !topic_peer_admitted(&send_path.topic_peer_filter, &topic_id, &peer) {
+                            send_path
+                                .wave2_stats
+                                .peer_filter_outbound_blocked
+                                .fetch_add(1, Ordering::Relaxed);
+                            if has_more_fallbacks {
+                                if let Some(timer) = state.pending_graft_timers.get_mut(&msg_id) {
+                                    timer.settle_graft_send(peer, false);
+                                }
+                            }
+                            continue;
+                        }
                         if state.apply_wire_graft_at(peer, now) {
                             stage_stats.record_grafts(1);
                         }
@@ -15699,6 +16225,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     let mut skipped_in_flight = false;
                     for &peer in &all_selected {
                         if !unsigned_peers.contains(&peer) {
+                            continue;
+                        }
+                        if !topic_peer_admitted(&send_path.topic_peer_filter, &topic_id, &peer) {
+                            send_path
+                                .wave2_stats
+                                .peer_filter_outbound_blocked
+                                .fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         any_wave2_target = true;
@@ -15939,6 +16472,16 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
 
         for task in work.batch_tasks {
+            if !task
+                .weights
+                .iter()
+                .all(|(t, _, _)| topic_peer_admitted(&send_path.topic_peer_filter, t, &task.peer))
+            {
+                wave2_stats
+                    .peer_filter_outbound_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             let cap = if task.is_critical {
                 critical_cap
             } else {
@@ -16006,6 +16549,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let egress_limiter = Arc::clone(egress_limiter);
             let stage_stats = Arc::clone(stage_stats);
             let rtt_tracker = Arc::clone(&send_path.rtt_tracker);
+            let send_wave2_stats = Arc::clone(wave2_stats);
+            let topic_peer_filter = Arc::clone(&send_path.topic_peer_filter);
             let peer = task.peer;
             let is_critical = task.is_critical;
             let abort_handle = in_flight.spawn(async move {
@@ -16014,6 +16559,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     egress_limiter,
                     stage_stats,
                     rtt_tracker,
+                    send_wave2_stats,
+                    topic_peer_filter,
                     PeerSendRequest {
                         reservation,
                         topic: task.primary_topic,
@@ -16193,6 +16740,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             );
                         }
                     }
+                    PeerSendOutcome::Filtered => {}
                 }
             }
         }
@@ -16791,6 +17339,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         if offer.next_attempt.is_some_and(|t| t > now) {
                             continue;
                         }
+                        if !topic_peer_admitted(&env.send_path.topic_peer_filter, topic_id, &peer) {
+                            env.send_path
+                                .wave2_stats
+                                .peer_filter_outbound_blocked
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
                         let rank = LateOfferRank::of(
                             *topic_id,
                             peer,
@@ -16923,7 +17478,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         for IhaveFlushWork {
             topic: topic_id,
             batch,
-            targets: ihave_targets,
+            targets: mut ihave_targets,
             late_offer,
             kind,
             local_origin,
@@ -16932,6 +17487,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             unsampled_legacy,
         } in work
         {
+            let before_filter = ihave_targets.len();
+            ihave_targets.retain(|peer| {
+                topic_peer_admitted(&env.send_path.topic_peer_filter, &topic_id, peer)
+            });
+            let blocked = before_filter.saturating_sub(ihave_targets.len());
+            if blocked > 0 {
+                env.send_path
+                    .wave2_stats
+                    .peer_filter_outbound_blocked
+                    .fetch_add(blocked as u64, Ordering::Relaxed);
+            }
             let is_non_final_cb = matches!(partition_union, Some((_, _, false)));
             if is_non_final_cb {
                 incomplete_cb_partitions.insert(topic_id);
@@ -17149,6 +17715,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     let stage_stats = Arc::clone(stage_stats);
                     let rtt_tracker = Arc::clone(&env.send_path.rtt_tracker);
                     let send_egress_limiter = Arc::clone(env.egress_limiter);
+                    let send_wave2_stats = Arc::clone(&env.send_path.wave2_stats);
+                    let topic_peer_filter = Arc::clone(&env.send_path.topic_peer_filter);
                     let handle = tokio::spawn(async move {
                         let _permit = permit;
                         Self::send_to_peer_with_timeout(
@@ -17156,6 +17724,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             send_egress_limiter,
                             stage_stats,
                             rtt_tracker,
+                            send_wave2_stats,
+                            topic_peer_filter,
                             PeerSendRequest {
                                 reservation,
                                 topic: topic_id,
@@ -17376,6 +17946,19 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 break;
             }
             examined += 1;
+            if !topic_peer_admitted(&send_path.topic_peer_filter, &topic, &entry.peer) {
+                send_path
+                    .wave2_stats
+                    .peer_filter_outbound_blocked
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut guard = topics.write_topic(&topic).await;
+                if let Some(state) = guard.get_mut(&topic) {
+                    state
+                        .deferred_eager_replies
+                        .retain(|candidate| *candidate != entry);
+                }
+                continue;
+            }
             // Snapshot only bounded identity metadata above. Re-read the cache
             // immediately before this attempt so an expiry, validator drop,
             // or loss of local-origin authority cannot race a stale clone.
@@ -17603,6 +18186,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     egress_limiter,
                     stage_stats,
                     rtt_tracker: &send_path.rtt_tracker,
+                    wave2_stats: &send_path.wave2_stats,
+                    topic_peer_filter: &send_path.topic_peer_filter,
                     topic,
                     stream_type: GossipStreamType::PubSub,
                     op: "EAGER",
@@ -17723,15 +18308,22 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
                 let served = state.stranded_ihave_served_peers(&msg_id).to_vec();
                 let is_v3 = bytes.first() == Some(&3);
-                let retry_targets: Vec<PeerId> = state
-                    .eager_peers
-                    .iter()
-                    .copied()
-                    .filter(|peer| {
-                        !served.contains(peer)
-                            && (!is_v3 || ctx.transport.supports_content_bound_msg_id(*peer))
-                    })
-                    .collect();
+                let mut retry_targets: Vec<PeerId> = Vec::new();
+                for &peer in &state.eager_peers {
+                    if served.contains(&peer)
+                        || (is_v3 && !ctx.transport.supports_content_bound_msg_id(peer))
+                    {
+                        continue;
+                    }
+                    if !topic_peer_admitted(&ctx.send_path.topic_peer_filter, &topic, &peer) {
+                        ctx.send_path
+                            .wave2_stats
+                            .peer_filter_outbound_blocked
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    retry_targets.push(peer);
+                }
                 let retry_already_delivered = state
                     .stranded_ihave
                     .iter()
@@ -17912,6 +18504,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     egress_limiter: &ctx.egress_limiter,
                     stage_stats: &ctx.stage_stats,
                     rtt_tracker: &ctx.send_path.rtt_tracker,
+                    wave2_stats: &ctx.send_path.wave2_stats,
+                    topic_peer_filter: &ctx.send_path.topic_peer_filter,
                     topic,
                     stream_type: GossipStreamType::PubSub,
                     op: "EAGER",
@@ -18184,12 +18778,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     continue;
                 }
 
-                // Collect all peers (eager + lazy) for random selection
                 let all_peers: Vec<PeerId> = state
                     .eager_peers
                     .iter()
                     .chain(state.lazy_peers.iter())
                     .copied()
+                    .filter(|peer| {
+                        topic_peer_admitted(&send_path.topic_peer_filter, topic_id, peer)
+                    })
                     .collect();
 
                 if all_peers.is_empty() {
@@ -18371,6 +18967,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 let send_stage_stats = Arc::clone(stage_stats);
                 let send_rtt_tracker = Arc::clone(&send_path.rtt_tracker);
                 let send_egress_limiter = Arc::clone(egress_limiter);
+                let send_wave2_stats = Arc::clone(&send_path.wave2_stats);
+                let send_topic_peer_filter = Arc::clone(&send_path.topic_peer_filter);
                 let handle = AbortOnDropSendHandle::new(tokio::spawn(async move {
                     let _permit = permit;
                     Self::send_to_peer_with_timeout(
@@ -18378,6 +18976,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         send_egress_limiter,
                         send_stage_stats,
                         send_rtt_tracker,
+                        send_wave2_stats,
+                        send_topic_peer_filter,
                         PeerSendRequest {
                             reservation,
                             topic: topic_id,
@@ -18410,6 +19010,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         // x0x #380: eviction, not a timeout sample.
                         claims
                             .record_results(Vec::new(), Vec::new(), vec![attempt])
+                            .await;
+                    }
+                    Ok(Ok(PeerSendOutcome::Filtered)) => {
+                        claims
+                            .record_results(Vec::new(), Vec::new(), Vec::new())
                             .await;
                     }
                     Ok(Ok(PeerSendOutcome::Deferred)) => {
@@ -18513,6 +19118,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .collect();
         let now = Instant::now();
         for peer in peers {
+            if !self.is_topic_peer_admitted(&topic, &peer) {
+                continue;
+            }
             // New peers enter LAZY first; score-aware maintenance chooses the
             // bounded EAGER subset instead of bulk-promoting the full view.
             state.add_new_peer_lazy(peer, now);
@@ -18560,6 +19168,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         for peer in peers {
             if state.preferred_eager_peers.len() >= MAX_PREFERRED_EAGER_PEERS {
                 break;
+            }
+            if !self.is_topic_peer_admitted(&topic, peer) {
+                continue;
             }
             if !state.preferred_eager_peers.contains(peer) {
                 state.preferred_eager_peers.push(*peer);
@@ -18649,6 +19260,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // degree maintenance decide which peers are worth promoting. This
         // avoids undoing send-side demotion/cooling on every membership refresh.
         for peer in connected_set.iter().copied() {
+            if !self.is_topic_peer_admitted(&topic, &peer) {
+                continue;
+            }
             state.add_new_peer_lazy(peer, now);
             if !previously_connected.contains(&peer) {
                 state.queue_late_local_offer(peer, now);
@@ -18657,7 +19271,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
         if let Some(preferred) = preferred {
             state.preferred_eager_peers.clear();
-            state.preferred_eager_peers.push(preferred);
+            if self.is_topic_peer_admitted(&topic, &preferred) {
+                state.preferred_eager_peers.push(preferred);
+            }
             state.refresh_preferred_eager_ceiling();
         }
         let (pruned, grafted) = state.maintain_degree_at(now);
@@ -18809,13 +19425,12 @@ impl<T: GossipTransport + 'static> PubSub for PlumtreePubSub<T> {
         let topics = self.topics.read_topic(&topic).await;
 
         let peer = if let Some(state) = topics.get(&topic) {
-            // Pick a peer (any eager or lazy)
             state
                 .eager_peers
                 .iter()
                 .chain(state.lazy_peers.iter())
-                .next()
                 .copied()
+                .find(|peer| self.is_topic_peer_admitted(&topic, peer))
         } else {
             None
         };
@@ -28875,6 +29490,7 @@ mod tests {
             peer_health_oracle,
             admission: Arc::new(admission::AdmissionControl::new()),
             wave2_stats: Arc::new(Wave2Stats::default()),
+            topic_peer_filter: Arc::new(StdRwLock::new(None)),
         };
         let topic = TopicId::new([57u8; 32]);
         let lazy_peer = test_peer_id(2);
@@ -30330,6 +30946,7 @@ mod tests {
             peer_health_oracle: flush_peer_health_oracle,
             admission: Arc::new(admission::AdmissionControl::new()),
             wave2_stats: Arc::new(Wave2Stats::default()),
+            topic_peer_filter: Arc::new(StdRwLock::new(None)),
         };
         let flush = tokio::spawn(async move {
             PlumtreePubSub::<BlockingTransport>::flush_ihave_batches(
@@ -30414,6 +31031,7 @@ mod tests {
             peer_health_oracle: flush_peer_health_oracle,
             admission: Arc::new(admission::AdmissionControl::new()),
             wave2_stats: Arc::new(Wave2Stats::default()),
+            topic_peer_filter: Arc::new(StdRwLock::new(None)),
         };
         let flush = tokio::spawn(async move {
             PlumtreePubSub::<BlockingTransport>::flush_ihave_batches(
@@ -30490,6 +31108,7 @@ mod tests {
             peer_health_oracle: Arc::new(StdRwLock::new(None)),
             admission: Arc::clone(&admission),
             wave2_stats: Arc::new(Wave2Stats::default()),
+            topic_peer_filter: Arc::new(StdRwLock::new(None)),
         };
 
         // Suppress the lazy peer on the Bulk topic: five Normal-kind

@@ -2513,9 +2513,13 @@ mod tests {
             .contains("hash mismatch"));
     }
 
+    fn test_now() -> Instant {
+        crate::TopicState::new().last_activity
+    }
+
     #[test]
     fn domain_controls_require_cap_key_domain_v1_confirmation() {
-        let now = Instant::now();
+        let now = test_now();
         let pk = vec![0x3a; KEY_BYTES];
         let agent_ref = KeyRef::from_public_key(KeyDomain::AgentSha256, &pk);
         let mut cache = KeyCache::default();

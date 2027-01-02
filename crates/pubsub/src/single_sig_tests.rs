@@ -1170,6 +1170,10 @@ impl InnerSignatureValidator for AgentDomainValidator {
     }
 }
 
+fn test_now() -> Instant {
+    TopicState::new().last_activity
+}
+
 async fn flush_key_controls(node: &Node) {
     PlumtreePubSub::<RecordingTransport>::flush_key_cache_controls(
         &node.ps.key_cache,
@@ -1178,7 +1182,7 @@ async fn flush_key_controls(node: &Node) {
         &node.ps.egress_limiter,
         &node.ps.stage_stats,
         &node.ps.wave2_stats,
-        Instant::now,
+        test_now,
     )
     .await;
 }
@@ -1372,7 +1376,7 @@ async fn unknown_key_timeout_drops_without_peer_penalty_and_releases_id() {
     // Expire after 5 s PENDING_TTL when `silent_relay` never supplies the key.
     {
         let mut kc = receiver.ps.key_cache.lock().expect("kc");
-        kc.expire(Instant::now() + Duration::from_secs(6));
+        kc.expire(test_now() + Duration::from_secs(6));
         assert_eq!(
             kc.session_pending_timeouts(AuthenticatedSession {
                 peer: silent_relay.id(),
@@ -1534,14 +1538,14 @@ async fn seen_set_ttl_is_420s_blocking_replays_past_360s_validity_window() {
         let state = guard.get_mut(&mesh.topic).expect("topic state");
         state.message_cache.lru.clear();
         state.replay_cache.clear();
-        let base = Instant::now();
+        let base = test_now();
         state.record_v3_seen_id(msg_id, false, base);
         assert!(state.has_live_v3_seen_id_at(&msg_id, base + Duration::from_secs(360)));
         assert!(state.has_live_v3_seen_id_at(&msg_id, base + Duration::from_secs(419)));
         assert!(!state.has_live_v3_seen_id_at(&msg_id, base + Duration::from_secs(420)));
 
         // Backdate to 360 s ago (where the old 360 s TTL would have expired!) -> MUST still suppress.
-        state.record_v3_seen_id(msg_id, false, Instant::now() - Duration::from_secs(360));
+        state.record_v3_seen_id(msg_id, false, test_now() - Duration::from_secs(360));
     }
     mesh.b
         .receive_from(&mesh.a, frame.clone())
@@ -1560,7 +1564,7 @@ async fn seen_set_ttl_is_420s_blocking_replays_past_360s_validity_window() {
         guard
             .get_mut(&mesh.topic)
             .expect("topic state")
-            .record_v3_seen_id(msg_id, false, Instant::now() - Duration::from_secs(418));
+            .record_v3_seen_id(msg_id, false, test_now() - Duration::from_secs(418));
     }
     mesh.b
         .receive_from(&mesh.a, frame.clone())
@@ -1575,7 +1579,7 @@ async fn seen_set_ttl_is_420s_blocking_replays_past_360s_validity_window() {
         guard
             .get_mut(&mesh.topic)
             .expect("topic state")
-            .record_v3_seen_id(msg_id, false, Instant::now() - Duration::from_secs(421));
+            .record_v3_seen_id(msg_id, false, test_now() - Duration::from_secs(421));
     }
     mesh.b
         .receive_from(&mesh.a, frame)
@@ -1755,7 +1759,7 @@ async fn mixed_mesh_late_signed_v3_duplicate_upgrades_cached_message_once_and_ra
         .verify_by_kind_stats()
         .for_kind(MessageKind::Eager)
         .attempts;
-    let flood_started = Instant::now();
+    let flood_started = test_now();
     for dup in flood_dups {
         relay
             .ps
@@ -1916,10 +1920,7 @@ async fn mixed_mesh_upgrade_probes_session_peers_without_deadlock_and_rearms_iha
         .receive_from(&sgss_a, single_sig::encode(&topic, &env_c).expect("encode"))
         .await
         .expect("accept sgss c");
-    relay2
-        .ps
-        .drive_wave2_flush_at(Instant::now(), true, 0)
-        .await;
+    relay2.ps.drive_wave2_flush_at(test_now(), true, 0).await;
     settle().await;
     for old in [&old_eager, &old_lazy] {
         assert!(
@@ -1938,10 +1939,7 @@ async fn mixed_mesh_upgrade_probes_session_peers_without_deadlock_and_rearms_iha
         )
         .await
         .expect("upgrade c");
-    relay2
-        .ps
-        .drive_wave2_flush_at(Instant::now(), true, 0)
-        .await;
+    relay2.ps.drive_wave2_flush_at(test_now(), true, 0).await;
     settle().await;
     for old in [&old_eager, &old_lazy] {
         assert!(

@@ -1,3 +1,4 @@
+use crate::key_cache::KeyRef;
 use anyhow::{anyhow, ensure, Result};
 use bytes::Bytes;
 use saorsa_gossip_types::{MessageHeader, MessageKind, TopicId};
@@ -12,6 +13,20 @@ const TOPIC_BYTES: usize = 32;
 const MAX_LEN_VARINT_BYTES: usize = 3;
 const SYNTHETIC_TTL: u8 = 10;
 
+/// Maximum past age (`300 s`) accepted for an SGSS inner origin timestamp.
+pub const SINGLE_SIG_MAX_PAST_AGE_SECS: u64 = 300;
+/// Maximum future clock skew (`60 s`) accepted for an SGSS inner origin timestamp.
+pub const SINGLE_SIG_MAX_FUTURE_SKEW_SECS: u64 = 60;
+
+/// Return `true` iff `origin_ts_secs` lies within `[-300 s, +60 s]` of `now_secs`.
+///
+/// An [`InnerSignatureValidator`] MUST validate framing, topic binding, and
+/// [`is_timestamp_fresh`] before returning [`InnerVerdict::UnknownKey`].
+pub const fn is_timestamp_fresh(origin_ts_secs: u64, now_secs: u64) -> bool {
+    now_secs.saturating_sub(origin_ts_secs) <= SINGLE_SIG_MAX_PAST_AGE_SECS
+        && origin_ts_secs.saturating_sub(now_secs) <= SINGLE_SIG_MAX_FUTURE_SKEW_SECS
+}
+
 /// Verdict returned by an [`InnerSignatureValidator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InnerVerdict {
@@ -21,6 +36,9 @@ pub enum InnerVerdict {
         /// Identity of the inner signer (e.g. the agent key id).
         origin: [u8; 32],
     },
+    /// Framing, topic binding, and `[-300 s, +60 s]` freshness passed, but the
+    /// referenced signing key is not yet in the local key cache.
+    UnknownKey(KeyRef),
     /// The payload must be dropped.
     Invalid,
 }
@@ -31,9 +49,11 @@ pub enum InnerVerdict {
 /// frames, so the validator becomes the sole authentication boundary for
 /// those frames.
 pub trait InnerSignatureValidator: Send + Sync {
-    /// Pure, synchronous and bounded. MUST verify the inner signature, that it
-    /// binds `topic` and the full `payload`, and origin freshness (SGSS frames
-    /// carry no outer timestamp). No I/O or side effects.
+    /// Pure, synchronous and bounded. MUST check framing, that the payload
+    /// binds `topic`, and `[-300 s, +60 s]` origin freshness
+    /// ([`is_timestamp_fresh`]) BEFORE looking up the key or returning
+    /// [`InnerVerdict::UnknownKey`], and then verify the inner signature over
+    /// the full `payload`. No I/O or side effects.
     fn verify(&self, topic: &TopicId, payload: &[u8]) -> InnerVerdict;
 }
 
@@ -44,11 +64,16 @@ pub struct SingleSigStatsSnapshot {
     pub frames_sent: u64,
     /// SGSS frames whose inner signature verified.
     pub frames_accepted: u64,
+    /// SGSS frames parked awaiting a cold inner key via `KeyCache`.
+    pub frames_parked: u64,
     /// SGSS frames refused before verification (malformed, sessionless,
     /// non-negotiated session, or topic without a validator).
     pub frames_refused: u64,
     /// SGSS frames whose inner signature failed verification.
     pub frames_invalid: u64,
+    /// Cached SGSS-only entries upgraded in place by a verified outer-signed
+    /// v3 duplicate while a non-SGSS peer needed a signed copy.
+    pub frames_upgraded: u64,
     /// Sends, IHAVE advertisements or IWANT replies skipped because the only
     /// cached copy is unsigned and the peer cannot receive SGSS.
     pub unservable: u64,
@@ -58,8 +83,10 @@ pub struct SingleSigStatsSnapshot {
 struct Counters {
     frames_sent: AtomicU64,
     frames_accepted: AtomicU64,
+    frames_parked: AtomicU64,
     frames_refused: AtomicU64,
     frames_invalid: AtomicU64,
+    frames_upgraded: AtomicU64,
     unservable: AtomicU64,
 }
 
@@ -134,12 +161,22 @@ impl SingleSigState {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_parked(&self) {
+        self.counters.frames_parked.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn record_refused(&self) {
         self.counters.frames_refused.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_invalid(&self) {
         self.counters.frames_invalid.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_upgraded(&self) {
+        self.counters
+            .frames_upgraded
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_unservable(&self) {
@@ -150,8 +187,10 @@ impl SingleSigState {
         SingleSigStatsSnapshot {
             frames_sent: self.counters.frames_sent.load(Ordering::Relaxed),
             frames_accepted: self.counters.frames_accepted.load(Ordering::Relaxed),
+            frames_parked: self.counters.frames_parked.load(Ordering::Relaxed),
             frames_refused: self.counters.frames_refused.load(Ordering::Relaxed),
             frames_invalid: self.counters.frames_invalid.load(Ordering::Relaxed),
+            frames_upgraded: self.counters.frames_upgraded.load(Ordering::Relaxed),
             unservable: self.counters.unservable.load(Ordering::Relaxed),
         }
     }

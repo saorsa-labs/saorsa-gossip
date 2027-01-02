@@ -5,8 +5,8 @@ use saorsa_gossip_identity::MlDsaKeyPair;
 use saorsa_gossip_transport::AuthenticatedSession;
 
 const ENVELOPE_MAGIC: &[u8; 6] = b"X0XV4E";
+const AGENT_ENVELOPE_MAGIC: &[u8; 6] = b"X0XV4A";
 const ENVELOPE_DOMAIN: &[u8] = b"test-x0xv4e";
-const FRESHNESS_SECS: u64 = 300;
 const ML_DSA_65_SIGNATURE_BYTES: usize = 3_309;
 
 struct Node {
@@ -184,7 +184,8 @@ impl EnvelopeValidator {
         let (len, rest) = rest.split_at_checked(4)?;
         let len = usize::try_from(u32::from_le_bytes(len.try_into().ok()?)).ok()?;
         let (body, signature) = rest.split_at_checked(len)?;
-        if signature.len() != ML_DSA_65_SIGNATURE_BYTES || now_secs().abs_diff(ts) > FRESHNESS_SECS
+        if signature.len() != ML_DSA_65_SIGNATURE_BYTES
+            || !single_sig::is_timestamp_fresh(ts, now_secs())
         {
             return None;
         }
@@ -1059,4 +1060,720 @@ async fn flag_toggle_only_changes_advertised_bit_and_respects_disabled_wave2() {
     );
     node.ps.set_single_signature_enabled(false);
     assert_eq!(caps(), key_cache::LOCAL_WAVE2_CAPS);
+}
+
+fn agent_key_ref(key: &MlDsaKeyPair) -> KeyRef {
+    KeyRef::from_public_key(KeyDomain::AgentSha256, key.public_key())
+}
+
+fn agent_signed_bytes(topic: TopicId, agent_id: &[u8; 32], ts: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"test-x0xv4a");
+    out.extend_from_slice(&topic.to_bytes());
+    out.extend_from_slice(agent_id);
+    out.extend_from_slice(&ts.to_le_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn seal_agent(
+    key: &MlDsaKeyPair,
+    claimed_agent_id: [u8; 32],
+    topic: TopicId,
+    ts: u64,
+    body: &[u8],
+) -> Bytes {
+    let signature = key
+        .sign(&agent_signed_bytes(topic, &claimed_agent_id, ts, body))
+        .expect("inner agent sign");
+    assert_eq!(signature.len(), ML_DSA_65_SIGNATURE_BYTES);
+    let mut out = Vec::new();
+    out.extend_from_slice(AGENT_ENVELOPE_MAGIC);
+    out.extend_from_slice(&claimed_agent_id);
+    out.extend_from_slice(&ts.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(body.len()).expect("len").to_le_bytes());
+    out.extend_from_slice(body);
+    out.extend_from_slice(&signature);
+    out.into()
+}
+
+struct AgentDomainValidator {
+    expected_topic: TopicId,
+    keys: KeyCacheHandle,
+    calls: AtomicUsize,
+}
+
+impl AgentDomainValidator {
+    fn new(expected_topic: TopicId, keys: KeyCacheHandle) -> Arc<Self> {
+        Arc::new(Self {
+            expected_topic,
+            keys,
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl InnerSignatureValidator for AgentDomainValidator {
+    fn verify(&self, topic: &TopicId, payload: &[u8]) -> InnerVerdict {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let Some(rest) = payload.strip_prefix(AGENT_ENVELOPE_MAGIC) else {
+            return InnerVerdict::Invalid;
+        };
+        let Some((claimed, rest)) = rest.split_at_checked(32) else {
+            return InnerVerdict::Invalid;
+        };
+        let Ok(claimed): std::result::Result<[u8; 32], _> = claimed.try_into() else {
+            return InnerVerdict::Invalid;
+        };
+        let Some((ts_bytes, rest)) = rest.split_at_checked(8) else {
+            return InnerVerdict::Invalid;
+        };
+        let Ok(ts_arr) = ts_bytes.try_into() else {
+            return InnerVerdict::Invalid;
+        };
+        let ts = u64::from_le_bytes(ts_arr);
+        let Some((len_bytes, rest)) = rest.split_at_checked(4) else {
+            return InnerVerdict::Invalid;
+        };
+        let Ok(len_arr) = len_bytes.try_into() else {
+            return InnerVerdict::Invalid;
+        };
+        let Ok(len) = usize::try_from(u32::from_le_bytes(len_arr)) else {
+            return InnerVerdict::Invalid;
+        };
+        let Some((body, signature)) = rest.split_at_checked(len) else {
+            return InnerVerdict::Invalid;
+        };
+        // Pre-park check order: exact framing -> topic binding -> [-300 s, +60 s] freshness.
+        if signature.len() != ML_DSA_65_SIGNATURE_BYTES
+            || *topic != self.expected_topic
+            || !single_sig::is_timestamp_fresh(ts, now_secs())
+        {
+            return InnerVerdict::Invalid;
+        }
+        let key_ref = KeyRef::agent_sha256(claimed);
+        let Some(public_key) = self.keys.lookup(key_ref) else {
+            return InnerVerdict::UnknownKey(key_ref);
+        };
+        match MlDsaKeyPair::verify(
+            &public_key,
+            &agent_signed_bytes(*topic, &claimed, ts, body),
+            signature,
+        ) {
+            Ok(true) => InnerVerdict::Valid { origin: claimed },
+            _ => InnerVerdict::Invalid,
+        }
+    }
+}
+
+async fn flush_key_controls(node: &Node) {
+    PlumtreePubSub::<RecordingTransport>::flush_key_cache_controls(
+        &node.ps.key_cache,
+        &node.ps.transport,
+        &node.ps.signing_key,
+        &node.ps.egress_limiter,
+        &node.ps.stage_stats,
+        &node.ps.wave2_stats,
+        Instant::now,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cross_domain_key_cache_never_collides_between_transport_and_agent_sha256() {
+    let node = Node::new(true);
+    let dual_key = test_signing_key();
+    let transport_ref = KeyRef::transport_peer_v2(dual_key.peer_id());
+    let agent_ref = agent_key_ref(&dual_key);
+    assert_ne!(transport_ref.id, agent_ref.id);
+
+    assert!(node
+        .ps
+        .insert_verified_key(transport_ref, dual_key.public_key().to_vec()));
+    assert!(node.ps.lookup_verified_key(transport_ref).is_some());
+    assert!(node.ps.lookup_verified_key(agent_ref).is_none());
+    assert!(node
+        .ps
+        .lookup_verified_key(KeyRef::agent_sha256(transport_ref.id))
+        .is_none());
+
+    assert!(!node.ps.insert_verified_key(
+        KeyRef::agent_sha256(transport_ref.id),
+        dual_key.public_key().to_vec()
+    ));
+    assert!(node
+        .ps
+        .insert_verified_key(agent_ref, dual_key.public_key().to_vec()));
+    assert!(node.ps.lookup_verified_key(agent_ref).is_some());
+    assert!(node
+        .ps
+        .lookup_verified_key(KeyRef::transport_peer_v2(PeerId::new(agent_ref.id)))
+        .is_none());
+}
+
+#[tokio::test]
+async fn unknown_key_parks_fetches_verifies_and_evicts_forged_key_responses() {
+    let topic = TopicId::new([0x71; 32]);
+    let a = Node::new(true);
+    let b = Node::new(true);
+    let c = Node::new(true);
+    pair(&a, &b).await;
+    pair(&b, &c).await;
+
+    let v_a = AgentDomainValidator::new(topic, a.ps.key_cache_handle());
+    let v_b = AgentDomainValidator::new(topic, b.ps.key_cache_handle());
+    let v_c = AgentDomainValidator::new(topic, c.ps.key_cache_handle());
+    a.ps.register_inner_signature_validator(topic, v_a);
+    b.ps.register_inner_signature_validator(topic, Arc::clone(&v_b) as Arc<_>);
+    c.ps.register_inner_signature_validator(topic, v_c);
+    b.set_peers(topic, &[c.id()], &[]).await;
+    let mut b_rx = b.ps.subscribe_ready(topic).await;
+
+    let cold_agent = test_signing_key();
+    let cold_ref = agent_key_ref(&cold_agent);
+    assert!(a
+        .ps
+        .insert_verified_key(cold_ref, cold_agent.public_key().to_vec()));
+
+    let envelope = seal_agent(&cold_agent, cold_ref.id, topic, now_secs(), b"cold-agent");
+    let msg_id = content_id(topic, &envelope);
+    let sgss_frame = single_sig::encode(&topic, &envelope).expect("encode sgss");
+
+    // 1. Cold arrival parks without delivering, forwarding, marking seen, or penalizing `a`.
+    a.tr.clear_sent();
+    b.tr.clear_sent();
+    b.receive_from(&a, sgss_frame)
+        .await
+        .expect("cold key parks cleanly");
+    assert_eq!(b.ps.single_signature_stats().frames_parked, 1);
+    assert_eq!(b.ps.single_signature_stats().frames_accepted, 0);
+    assert_eq!(b.ps.single_signature_stats().frames_invalid, 0);
+    assert_eq!(v_b.calls(), 1);
+    assert!(b_rx.try_recv().is_err(), "must not deliver before verify");
+    assert!(
+        !b.has_seen(topic, &msg_id).await,
+        "must not mark seen while parked"
+    );
+    assert_eq!(b.cached_single_sig_only(topic, &msg_id).await, None);
+    assert!(
+        b.frames_to(c.id()).is_empty(),
+        "must not forward while parked"
+    );
+    assert_eq!(b.invalid_score_for(topic, a.id()), 0.0);
+
+    // 2. `b` emits unsigned DomainRequest to `a`; `a` replies with unsigned DomainResponse.
+    flush_key_controls(&b).await;
+    let req_frames = b.all_frames_to(a.id());
+    assert_eq!(req_frames.len(), 1);
+    assert!(
+        control_batch::is_control_batch(&req_frames[0]) && req_frames[0].len() < 80,
+        "DomainRequest must ride unsigned SGCB (< 80 B), got {} B",
+        req_frames[0].len()
+    );
+    a.receive_from(&b, req_frames[0].clone())
+        .await
+        .expect("a accepts DomainRequest");
+
+    flush_key_controls(&a).await;
+    let resp_frames = a.all_frames_to(b.id());
+    assert_eq!(resp_frames.len(), 1);
+    assert!(control_batch::is_control_batch(&resp_frames[0]));
+
+    // 3. `b` receives DomainResponse -> verifies once, delivers, marks seen, and forwards to `c`.
+    b.receive_from(&a, resp_frames[0].clone())
+        .await
+        .expect("b replays parked SGSS after DomainResponse");
+    assert_eq!(b.ps.single_signature_stats().frames_accepted, 1);
+    assert_eq!(b.ps.key_cache_stats().replay_success, 1);
+    assert_eq!(b.invalid_score_for(topic, a.id()), 0.0);
+    assert!(b.has_seen(topic, &msg_id).await);
+    assert_eq!(
+        b_rx.try_recv().expect("delivered after key fetch").1,
+        envelope
+    );
+    let forwarded = b.frames_to(c.id());
+    assert_eq!(forwarded.len(), 1);
+    assert!(sgss(&forwarded[0]));
+
+    // 4. Forged signature under a hash-matching cold key penalizes `a` on replay AND evicts the unverified key.
+    let attacker_agent = test_signing_key();
+    let attacker_ref = agent_key_ref(&attacker_agent);
+    let impostor_signer = test_signing_key();
+    assert!(a
+        .ps
+        .insert_verified_key(attacker_ref, attacker_agent.public_key().to_vec()));
+    let forged_env = seal_agent(
+        &impostor_signer,
+        attacker_ref.id,
+        topic,
+        now_secs(),
+        b"forged-cold",
+    );
+    let forged_id = content_id(topic, &forged_env);
+    a.tr.clear_sent();
+    b.tr.clear_sent();
+    b.receive_from(&a, single_sig::encode(&topic, &forged_env).expect("encode"))
+        .await
+        .expect("parks before key arrives");
+    flush_key_controls(&b).await;
+    for req in b.all_frames_to(a.id()) {
+        a.receive_from(&b, req).await.expect("a req");
+    }
+    flush_key_controls(&a).await;
+    for resp in a.all_frames_to(b.id()) {
+        b.receive_from(&a, resp).await.expect("b resp");
+    }
+    assert_eq!(b.ps.single_signature_stats().frames_invalid, 1);
+    assert_eq!(b.ps.key_cache_stats().replay_failure, 1);
+    assert!(b.invalid_score_for(topic, a.id()) > 0.0);
+    assert!(!b.has_seen(topic, &forged_id).await);
+    assert!(b_rx.try_recv().is_err());
+    assert!(
+        b.ps.key_cache_handle().peek(attacker_ref).is_none(),
+        "key that failed every replay signature check must be evicted from resolved LRU"
+    );
+}
+
+#[tokio::test]
+async fn unknown_key_timeout_drops_without_peer_penalty_and_releases_id() {
+    let topic = TopicId::new([0x72; 32]);
+    let silent_relay = Node::new(true);
+    let honest_relay = Node::new(true);
+    let receiver = Node::new(true);
+    pair(&silent_relay, &receiver).await;
+    pair(&honest_relay, &receiver).await;
+
+    let validator = AgentDomainValidator::new(topic, receiver.ps.key_cache_handle());
+    receiver
+        .ps
+        .register_inner_signature_validator(topic, validator);
+    let mut rx = receiver.ps.subscribe_ready(topic).await;
+
+    let cold_agent = test_signing_key();
+    let cold_ref = agent_key_ref(&cold_agent);
+    assert!(honest_relay
+        .ps
+        .insert_verified_key(cold_ref, cold_agent.public_key().to_vec()));
+
+    let envelope = seal_agent(&cold_agent, cold_ref.id, topic, now_secs(), b"timeout-safe");
+    let msg_id = content_id(topic, &envelope);
+    let sgss_frame = single_sig::encode(&topic, &envelope).expect("encode");
+
+    receiver
+        .receive_from(&silent_relay, sgss_frame.clone())
+        .await
+        .expect("parked");
+    assert_eq!(receiver.ps.single_signature_stats().frames_parked, 1);
+
+    // Expire after 5 s PENDING_TTL when `silent_relay` never supplies the key.
+    {
+        let mut kc = receiver.ps.key_cache.lock().expect("kc");
+        kc.expire(Instant::now() + Duration::from_secs(6));
+        assert_eq!(
+            kc.session_pending_timeouts(AuthenticatedSession {
+                peer: silent_relay.id(),
+                generation: 1,
+            }),
+            1
+        );
+    }
+    assert_eq!(receiver.ps.key_cache_stats().pending_timeouts, 1);
+    assert_eq!(
+        receiver.invalid_score_for(topic, silent_relay.id()),
+        0.0,
+        "key fetch timeout must never penalize P4 invalid-message score"
+    );
+    assert!(!receiver.has_seen(topic, &msg_id).await);
+
+    // `honest_relay` can now deliver and supply the key for the exact same `msg_id`.
+    receiver.tr.clear_sent();
+    honest_relay.tr.clear_sent();
+    receiver
+        .receive_from(&honest_relay, sgss_frame)
+        .await
+        .expect("parked from honest relay");
+    flush_key_controls(&receiver).await;
+    for req in receiver.all_frames_to(honest_relay.id()) {
+        honest_relay
+            .receive_from(&receiver, req)
+            .await
+            .expect("req");
+    }
+    flush_key_controls(&honest_relay).await;
+    for resp in honest_relay.all_frames_to(receiver.id()) {
+        receiver
+            .receive_from(&honest_relay, resp)
+            .await
+            .expect("resp");
+    }
+    assert_eq!(
+        rx.try_recv().expect("delivered from honest relay").1,
+        envelope
+    );
+}
+
+#[tokio::test]
+async fn freshness_bounds_enforce_minus_300s_to_plus_60s_before_unknown_key_parking() {
+    let now = 1_000_000u64;
+    assert!(!single_sig::is_timestamp_fresh(now - 301, now));
+    assert!(single_sig::is_timestamp_fresh(now - 300, now));
+    assert!(single_sig::is_timestamp_fresh(now, now));
+    assert!(single_sig::is_timestamp_fresh(now + 60, now));
+    assert!(!single_sig::is_timestamp_fresh(now + 61, now));
+
+    let topic = TopicId::new([0x73; 32]);
+    let wrong_topic = TopicId::new([0x74; 32]);
+    let a = Node::new(true);
+    let b = Node::new(true);
+    pair(&a, &b).await;
+    let validator = AgentDomainValidator::new(topic, b.ps.key_cache_handle());
+    b.ps.register_inner_signature_validator(topic, Arc::clone(&validator) as Arc<_>);
+    b.ps.register_inner_signature_validator(wrong_topic, Arc::clone(&validator) as Arc<_>);
+
+    let cold_agent = test_signing_key();
+    let cold_ref = agent_key_ref(&cold_agent);
+    let base_now = now_secs();
+
+    // Framing error, wrong topic, -301 s, and +61 s MUST reject as Invalid BEFORE parking UnknownKey!
+    let bad_framing = single_sig::encode(&topic, b"not-an-envelope").expect("encode");
+    let bad_topic_env = seal_agent(&cold_agent, cold_ref.id, topic, base_now, b"wrong-topic");
+    let bad_topic = single_sig::encode(&wrong_topic, &bad_topic_env).expect("encode");
+    let too_old = single_sig::encode(
+        &topic,
+        &seal_agent(&cold_agent, cold_ref.id, topic, base_now - 301, b"too-old"),
+    )
+    .expect("encode");
+    let too_future = single_sig::encode(
+        &topic,
+        &seal_agent(
+            &cold_agent,
+            cold_ref.id,
+            topic,
+            now_secs() + 61,
+            b"too-future",
+        ),
+    )
+    .expect("encode");
+
+    for rejected in [bad_framing, bad_topic, too_old, too_future] {
+        assert!(b.receive_from(&a, rejected).await.is_err());
+    }
+    assert_eq!(
+        b.ps.single_signature_stats().frames_parked,
+        0,
+        "pre-park framing/topic/freshness failures must never park in KeyCache"
+    );
+    assert_eq!(b.ps.single_signature_stats().frames_invalid, 4);
+
+    // Exact window boundaries (-300 s and +60 s) pass pre-park freshness and park on UnknownKey
+    // (use -299 s for the past boundary if wall clock ticks by 1 s during test execution,
+    // and test exact -300 s when clock does not tick).
+    let t0 = now_secs();
+    let at_past_edge = seal_agent(&cold_agent, cold_ref.id, topic, t0 - 300, b"minus-300");
+    let t1 = now_secs();
+    if t1 == t0 {
+        b.receive_from(
+            &a,
+            single_sig::encode(&topic, &at_past_edge).expect("encode"),
+        )
+        .await
+        .expect("-300 s accepted into UnknownKey park");
+    } else {
+        let retry_edge = seal_agent(&cold_agent, cold_ref.id, topic, t1 - 300, b"minus-300");
+        b.receive_from(&a, single_sig::encode(&topic, &retry_edge).expect("encode"))
+            .await
+            .expect("-300 s accepted into UnknownKey park");
+    }
+    let at_future_edge = seal_agent(&cold_agent, cold_ref.id, topic, now_secs() + 60, b"plus-60");
+    b.receive_from(
+        &a,
+        single_sig::encode(&topic, &at_future_edge).expect("encode"),
+    )
+    .await
+    .expect("+60 s accepted into UnknownKey park");
+    assert_eq!(b.ps.single_signature_stats().frames_parked, 2);
+}
+
+#[tokio::test]
+async fn seen_set_ttl_is_420s_blocking_replays_past_360s_validity_window() {
+    assert_eq!(super::V3_SEEN_TTL_SECS, 420);
+    let mesh = three_node_mesh().await;
+    let mut rx = mesh.b.ps.subscribe_ready(mesh.topic).await;
+    let envelope = seal(
+        &mesh.origin_key,
+        mesh.origin_key.peer_id(),
+        mesh.topic,
+        now_secs(),
+        b"420s-seen-ttl",
+    );
+    let msg_id = content_id(mesh.topic, &envelope);
+    let frame = single_sig::encode(&mesh.topic, &envelope).expect("encode");
+
+    mesh.b
+        .receive_from(&mesh.a, frame.clone())
+        .await
+        .expect("initial SGSS accepted");
+    assert_eq!(rx.try_recv().expect("delivered").1, envelope);
+    assert_eq!(mesh.validator.calls(), 1);
+
+    // Clear 60 s payload caches so 420 s `v3_seen_ids` is the sole replay barrier.
+    {
+        let mut guard = mesh.b.ps.topics.write_topic(&mesh.topic).await;
+        let state = guard.get_mut(&mesh.topic).expect("topic state");
+        state.message_cache.lru.clear();
+        state.replay_cache.clear();
+        let base = Instant::now();
+        state.record_v3_seen_id(msg_id, false, base);
+        assert!(state.has_live_v3_seen_id_at(&msg_id, base + Duration::from_secs(360)));
+        assert!(state.has_live_v3_seen_id_at(&msg_id, base + Duration::from_secs(419)));
+        assert!(!state.has_live_v3_seen_id_at(&msg_id, base + Duration::from_secs(420)));
+
+        // Backdate to 360 s ago (where the old 360 s TTL would have expired!) -> MUST still suppress.
+        state.record_v3_seen_id(msg_id, false, Instant::now() - Duration::from_secs(360));
+    }
+    mesh.b
+        .receive_from(&mesh.a, frame.clone())
+        .await
+        .expect("360 s duplicate still suppressed");
+    assert_eq!(
+        mesh.validator.calls(),
+        1,
+        "420 s seen-set must suppress duplicate at 360 s without re-verifying"
+    );
+    assert!(rx.try_recv().is_err());
+
+    // Backdate to 418 s ago -> still suppressed.
+    {
+        let mut guard = mesh.b.ps.topics.write_topic(&mesh.topic).await;
+        guard
+            .get_mut(&mesh.topic)
+            .expect("topic state")
+            .record_v3_seen_id(msg_id, false, Instant::now() - Duration::from_secs(418));
+    }
+    mesh.b
+        .receive_from(&mesh.a, frame.clone())
+        .await
+        .expect("418 s duplicate still suppressed");
+    assert_eq!(mesh.validator.calls(), 1);
+    assert!(rx.try_recv().is_err());
+
+    // Backdate to 421 s ago -> expired past 420 s TTL, re-enters validator.
+    {
+        let mut guard = mesh.b.ps.topics.write_topic(&mesh.topic).await;
+        guard
+            .get_mut(&mesh.topic)
+            .expect("topic state")
+            .record_v3_seen_id(msg_id, false, Instant::now() - Duration::from_secs(421));
+    }
+    mesh.b
+        .receive_from(&mesh.a, frame)
+        .await
+        .expect("expired past 420 s re-verifies");
+    assert_eq!(mesh.validator.calls(), 2);
+}
+
+#[tokio::test]
+async fn mixed_mesh_late_signed_v3_duplicate_upgrades_cached_message_once_and_rate_limits() {
+    let origin_key = test_signing_key();
+    let validator = EnvelopeValidator::new(&[&origin_key]);
+    let topic = TopicId::new([0x75; 32]);
+
+    let sgss_origin = Node::new(true);
+    let relay = Node::new(true);
+    let signed_dup_peer = Node::new(false);
+    let attacker_peer = Node::new(false);
+    let non_sgss_consumer = Node::new(false);
+
+    for peer in [
+        &sgss_origin,
+        &signed_dup_peer,
+        &attacker_peer,
+        &non_sgss_consumer,
+    ] {
+        pair(&relay, peer).await;
+    }
+    register(&[&sgss_origin, &relay], topic, &validator);
+    relay.set_peers(topic, &[], &[non_sgss_consumer.id()]).await;
+    let mut relay_rx = relay.ps.subscribe_ready(topic).await;
+    let mut consumer_rx = non_sgss_consumer.ps.subscribe_ready(topic).await;
+
+    let envelope = seal(
+        &origin_key,
+        origin_key.peer_id(),
+        topic,
+        now_secs(),
+        b"mixed-mesh-upgrade",
+    );
+    let msg_id = content_id(topic, &envelope);
+    let sgss_frame = single_sig::encode(&topic, &envelope).expect("encode sgss");
+
+    // 1. SGSS copy arrives first: cached as `single_sig_only`, unservable to `non_sgss_consumer`.
+    relay
+        .receive_from(&sgss_origin, sgss_frame)
+        .await
+        .expect("relay accepts SGSS");
+    assert_eq!(
+        relay_rx.try_recv().expect("relay delivered once").1,
+        envelope
+    );
+    assert_eq!(
+        relay.cached_single_sig_only(topic, &msg_id).await,
+        Some(true)
+    );
+    relay
+        .ps
+        .handle_iwant(non_sgss_consumer.id(), topic, vec![msg_id])
+        .await
+        .expect("iwant before upgrade");
+    assert!(
+        relay.frames_to(non_sgss_consumer.id()).is_empty(),
+        "unsigned-only entry must not be served to non-SGSS peer"
+    );
+
+    // 2. Forged outer signature on duplicate MUST fail verification, penalize attacker, and leave cache un-upgraded.
+    let mut forged_dup: GossipMessage = postcard::from_bytes(&signed_v3_raw(
+        &attacker_peer.ps.signing_key,
+        topic,
+        &envelope,
+    ))
+    .expect("decode");
+    forged_dup.signature[0] ^= 0xff;
+    let forged_dup_wire: Bytes = postcard::to_stdvec(&forged_dup).expect("encode").into();
+    assert!(relay
+        .receive_from(&attacker_peer, forged_dup_wire)
+        .await
+        .is_err());
+    assert!(relay.invalid_score_for(topic, attacker_peer.id()) > 0.0);
+    assert_eq!(
+        relay.cached_single_sig_only(topic, &msg_id).await,
+        Some(true),
+        "forged outer sig must not clear single_sig_only"
+    );
+    assert_eq!(relay.ps.single_signature_stats().frames_upgraded, 0);
+
+    // 3. Genuine signed v3 duplicate verifies outer sig ONCE, attaches origin_auth, and clears single_sig_only.
+    let outer_verifies_before = relay
+        .ps
+        .verify_by_kind_stats()
+        .for_kind(MessageKind::Eager)
+        .attempts;
+    let signed_dup = signed_v3_raw(&signed_dup_peer.ps.signing_key, topic, &envelope);
+    relay
+        .receive_from(&signed_dup_peer, signed_dup.clone())
+        .await
+        .expect("genuine signed duplicate accepted");
+    assert_eq!(
+        relay
+            .ps
+            .verify_by_kind_stats()
+            .for_kind(MessageKind::Eager)
+            .attempts,
+        outer_verifies_before + 1
+    );
+    assert_eq!(
+        relay.cached_single_sig_only(topic, &msg_id).await,
+        Some(false)
+    );
+    assert_eq!(relay.ps.single_signature_stats().frames_upgraded, 1);
+    assert!(
+        relay_rx.try_recv().is_err(),
+        "upgrade must never re-deliver to local subscribers"
+    );
+
+    // 4. Subsequent signed duplicate of the SAME msg_id spends ZERO outer ML-DSA verifications ("once per ID").
+    relay
+        .receive_from(&signed_dup_peer, signed_dup)
+        .await
+        .expect("third duplicate ignored pre-verify");
+    assert_eq!(
+        relay
+            .ps
+            .verify_by_kind_stats()
+            .for_kind(MessageKind::Eager)
+            .attempts,
+        outer_verifies_before + 1,
+        "already-upgraded cached message must not verify outer sig a second time"
+    );
+    assert_eq!(relay.ps.single_signature_stats().frames_upgraded, 1);
+
+    // 5. `non_sgss_consumer` now pulls via IWANT and receives a valid signed v3 frame whose signature verifies!
+    relay
+        .ps
+        .handle_iwant(non_sgss_consumer.id(), topic, vec![msg_id])
+        .await
+        .expect("iwant after upgrade");
+    let served = relay.frames_to(non_sgss_consumer.id());
+    assert_eq!(served.len(), 1);
+    assert!(!sgss(&served[0]));
+    non_sgss_consumer
+        .receive_from(&relay, served[0].clone())
+        .await
+        .expect("non-SGSS consumer verifies upgraded outer signature");
+    assert_eq!(
+        consumer_rx
+            .try_recv()
+            .expect("delivered to non-SGSS consumer")
+            .1,
+        envelope
+    );
+
+    // 6. Per-peer rate limit caps outer-sig upgrade verifications under duplicate burst floods.
+    let flood_peer = Node::new(false);
+    pair(&relay, &flood_peer).await;
+    let mut flood_dups = Vec::new();
+    for idx in 0u32..40 {
+        let env = seal(
+            &origin_key,
+            origin_key.peer_id(),
+            topic,
+            now_secs(),
+            &idx.to_le_bytes(),
+        );
+        relay
+            .receive_from(
+                &sgss_origin,
+                single_sig::encode(&topic, &env).expect("encode"),
+            )
+            .await
+            .expect("sgss flood seed");
+        flood_dups.push(signed_v3_raw(&flood_peer.ps.signing_key, topic, &env));
+    }
+    let attempts_before_flood = relay
+        .ps
+        .verify_by_kind_stats()
+        .for_kind(MessageKind::Eager)
+        .attempts;
+    let flood_started = Instant::now();
+    for dup in flood_dups {
+        relay
+            .ps
+            .handle_authenticated_message(
+                AuthenticatedSession {
+                    peer: flood_peer.id(),
+                    generation: 1,
+                },
+                dup,
+            )
+            .await
+            .expect("flood duplicate handled");
+    }
+    let max_with_refill = (super::SIG_UPGRADE_BURST
+        + (flood_started.elapsed().as_secs_f64() * super::SIG_UPGRADE_REFILL_PER_SEC).ceil())
+        as u64;
+    let flood_attempts = relay
+        .ps
+        .verify_by_kind_stats()
+        .for_kind(MessageKind::Eager)
+        .attempts
+        - attempts_before_flood;
+    assert!(
+        flood_attempts >= super::SIG_UPGRADE_BURST as u64
+            && flood_attempts <= max_with_refill
+            && flood_attempts < 40,
+        "per-peer upgrade token bucket must cap outer ML-DSA verifications (attempts={flood_attempts}, max_with_refill={max_with_refill})"
+    );
 }

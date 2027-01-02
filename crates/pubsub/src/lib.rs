@@ -5899,6 +5899,7 @@ impl TopicState {
     fn take_due_delayed_iwants_at(
         &mut self,
         now: Instant,
+        max_tasks: usize,
         unsigned_peers: &HashSet<PeerId>,
     ) -> Vec<(PeerId, Vec<MessageIdType>, bool)> {
         if self.pending_delayed_iwants.is_empty() {
@@ -5926,6 +5927,9 @@ impl TopicState {
                 self.pending_delayed_iwants.remove(&msg_id);
                 continue;
             }
+            if by_peer.len() >= max_tasks && !by_peer.contains_key(&peer) {
+                continue;
+            }
             if !early_confirmed
                 && (self.pending_graft_timers.contains_key(&msg_id)
                     || self
@@ -5942,27 +5946,30 @@ impl TopicState {
                     }
                 }
             }
-            self.pending_delayed_iwants.remove(&msg_id);
 
             let mut prior_failures = 0_u8;
+            let mut has_existing = false;
             if let Some(existing) = self.outstanding_iwants.get(&msg_id) {
+                has_existing = true;
                 if existing.peer == peer {
                     if existing.retry_pending
                         || existing
                             .retry_not_before
                             .is_some_and(|not_before| now < not_before)
                     {
+                        self.pending_delayed_iwants.remove(&msg_id);
                         continue;
                     }
                     prior_failures = existing.failures;
                 } else if existing.retry_not_before.is_none() {
+                    self.pending_delayed_iwants.remove(&msg_id);
                     continue;
                 }
-                self.outstanding_iwants.remove(&msg_id);
             }
-            if self.outstanding_iwants.len() >= MAX_IHAVE_BATCH_SIZE {
+            if self.outstanding_iwants.len() >= MAX_IHAVE_BATCH_SIZE && !has_existing {
                 continue;
             }
+            self.pending_delayed_iwants.remove(&msg_id);
             self.outstanding_iwants.insert(
                 msg_id,
                 OutstandingIwant {
@@ -5987,6 +5994,40 @@ impl TopicState {
             .into_iter()
             .map(|(peer, (ids, closed))| (peer, ids, closed))
             .collect()
+    }
+
+    fn rollback_unspawned_delayed_iwant(
+        &mut self,
+        peer: PeerId,
+        msg_ids: &[MessageIdType],
+        now: Instant,
+    ) -> usize {
+        let mut rearmed = 0usize;
+        for &msg_id in msg_ids {
+            if self
+                .outstanding_iwants
+                .get(&msg_id)
+                .is_some_and(|o| o.peer == peer && !o.retry_pending && o.retry_not_before.is_none())
+            {
+                self.outstanding_iwants.remove(&msg_id);
+            }
+            if !self.has_message(&msg_id)
+                && !self.pending_delayed_iwants.contains_key(&msg_id)
+                && self.pending_delayed_iwants.len() < MAX_IHAVE_BATCH_SIZE
+            {
+                self.pending_delayed_iwants.insert(
+                    msg_id,
+                    PendingDelayedIwant {
+                        peer,
+                        deadline: now,
+                        wake_on_confirm: false,
+                        deferrals: 0,
+                    },
+                );
+                rearmed += 1;
+            }
+        }
+        rearmed
     }
 
     fn record_graft_sent(&mut self, msg_id: MessageIdType, peer: PeerId, now: Instant) {
@@ -8681,6 +8722,39 @@ impl ShardedTopicMap {
         Some(guards)
     }
 
+    fn rollback_delayed_iwant_task(
+        self: &Arc<Self>,
+        delayed_iwants_pending: &Arc<AtomicUsize>,
+        topic: TopicId,
+        peer: PeerId,
+        msg_ids: Vec<MessageIdType>,
+    ) {
+        let now = Instant::now();
+        let shard_idx = self.shard_index(&topic);
+        if let Ok(mut guard) = self.shards[shard_idx].try_write() {
+            if let Some(state) = guard.get_mut(&topic) {
+                let rearmed = state.rollback_unspawned_delayed_iwant(peer, &msg_ids, now);
+                if rearmed > 0 {
+                    delayed_iwants_pending.fetch_add(rearmed, Ordering::AcqRel);
+                }
+            }
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let topics = Arc::clone(self);
+            let pending = Arc::clone(delayed_iwants_pending);
+            runtime.spawn(async move {
+                let mut guard = topics.write_topic(&topic).await;
+                if let Some(state) = guard.get_mut(&topic) {
+                    let rearmed = state.rollback_unspawned_delayed_iwant(peer, &msg_ids, now);
+                    if rearmed > 0 {
+                        pending.fetch_add(rearmed, Ordering::AcqRel);
+                    }
+                }
+            });
+        }
+    }
+
     /// Acquire a **read** lock on every shard (background tasks).
     async fn read_all(
         &self,
@@ -9477,10 +9551,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 false
             }
         });
-        Self::decrement_graft_timers_pending(
-            &self.delayed_iwants_pending,
-            dropped_delayed_iwants,
-        );
+        Self::decrement_graft_timers_pending(&self.delayed_iwants_pending, dropped_delayed_iwants);
 
         let previously_eager = state.eager_peers.clone();
         let (pruned, grafted) = state.maintain_degree_at(now);
@@ -16162,7 +16233,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let Ok(header_bytes) = postcard::to_stdvec(&header) else {
                 return PeerSendOutcome::NotConnected;
             };
-            let signature = signing_key.sign(&header_bytes).unwrap_or_default();
+            let Ok(signature) = signing_key.sign(&header_bytes) else {
+                return PeerSendOutcome::NotConnected;
+            };
             let msg = GossipMessage {
                 header,
                 payload: Some(payload),
@@ -16483,6 +16556,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16592,6 +16667,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16626,6 +16703,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16661,6 +16740,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16771,11 +16852,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         stale.push(session);
                     }
                 }
-                let mut stale_peer_ids = HashSet::with_capacity(stale.len());
+                let mut disconnected_peer_ids = HashSet::with_capacity(stale.len());
                 if !stale.is_empty() {
                     for session in &stale {
-                        send_path.rtt_tracker.clear_srtt(&session.peer);
-                        stale_peer_ids.insert(session.peer);
+                        if transport.authenticated_session(session.peer).is_none() {
+                            send_path.rtt_tracker.clear_srtt(&session.peer);
+                            disconnected_peer_ids.insert(session.peer);
+                        }
                     }
                     if let Ok(mut cache) = key_cache.lock() {
                         for session in stale {
@@ -16783,7 +16866,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         }
                     }
                 }
-                (set, stale_peer_ids)
+                (set, disconnected_peer_ids)
             } else {
                 (HashSet::new(), HashSet::new())
             };
@@ -16883,8 +16966,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     }
                     if peer_filter.is_some() && !state.pending_delayed_iwants.is_empty() {
                         state.pending_delayed_iwants.retain(|_, entry| {
-                            if topic_peer_admitted_with(peer_filter.as_ref(), &topic_id, &entry.peer)
-                            {
+                            if topic_peer_admitted_with(
+                                peer_filter.as_ref(),
+                                &topic_id,
+                                &entry.peer,
+                            ) {
                                 true
                             } else {
                                 send_path
@@ -16895,7 +16981,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             }
                         });
                     }
-                    let fired_delayed = state.take_due_delayed_iwants_at(now, &unsigned_peers);
+                    let delayed_budget =
+                        max_due_grafts.saturating_sub(due_grafts.len() + due_delayed_iwants.len());
+                    let fired_delayed =
+                        state.take_due_delayed_iwants_at(now, delayed_budget, &unsigned_peers);
                     remaining_delayed_iwants =
                         remaining_delayed_iwants.saturating_add(state.pending_delayed_iwants.len());
                     for (peer, msg_ids, closed_handshake_hold) in fired_delayed {
@@ -17088,7 +17177,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             if let Ok(mut cache) = key_cache.lock() {
                 for task in &due_delayed_iwants {
                     if task.closed_handshake_hold {
-                        cache.close_handshake_hold(task.peer);
+                        cache.close_handshake_hold_if_due(task.peer, now);
                     }
                 }
             }
@@ -17223,6 +17312,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         in_flight: &mut tokio::task::JoinSet<Wave2SendCompletion>,
         in_flight_normal_peers: &mut HashMap<PeerId, usize>,
         in_flight_normal_tasks: &mut HashMap<tokio::task::Id, PeerId>,
+        topics: &Arc<ShardedTopicMap>,
+        delayed_iwants_pending: &Arc<AtomicUsize>,
         critical_ihave_pending: &Arc<AtomicBool>,
         transport: &Arc<PolicyTransport<T>>,
         key_cache: &Arc<Mutex<key_cache::KeyCache>>,
@@ -17281,7 +17372,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
         for task in work.due_delayed_iwants {
             if in_flight.len() >= critical_cap {
-                break;
+                topics.rollback_delayed_iwant_task(
+                    delayed_iwants_pending,
+                    task.topic,
+                    task.peer,
+                    task.msg_ids,
+                );
+                continue;
             }
             let transport = Arc::clone(transport);
             let key_cache = Arc::clone(key_cache);
@@ -17695,6 +17792,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &self.topics,
+            &self.delayed_iwants_pending,
             &self.wave2_critical_ihave_pending,
             &self.transport,
             &self.key_cache,
@@ -44446,6 +44545,8 @@ mod wave1_136_tests {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &host.topics,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &host.transport,
             &host.key_cache,
@@ -44495,6 +44596,8 @@ mod wave1_136_tests {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &host.topics,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &host.transport,
             &host.key_cache,
@@ -44553,6 +44656,8 @@ mod wave1_136_tests {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &host.topics,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &host.transport,
             &host.key_cache,

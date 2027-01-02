@@ -81,10 +81,11 @@ pub(crate) const CAP_CONTENT_BOUND_MSG_ID: u64 = 1 << 3;
 pub(crate) const CAP_PRIORITY_HINT_V1: u64 = 1 << 4;
 pub(crate) const CAP_SINGLE_SIG_V1: u64 = 1 << 5;
 pub(crate) const SINGLE_SIG_SESSION_CAPS: u64 = CAP_SINGLE_SIG_V1 | CAP_CONTENT_BOUND_MSG_ID;
+// Bit 6 (`1 << 6`) is reserved for `CAP_KEY_DOMAIN_V1`.
 /// P1.6: carry post-confirmation `KeyCache` controls (`Ack`, `Request`,
 /// `Response`, and subsequent `Capabilities` — never `Hello`) unsigned inside
 /// `\xffSGCB\x01`.
-pub(crate) const CAP_UNSIGNED_KEY_CONTROL_V1: u64 = 1 << 6;
+pub(crate) const CAP_UNSIGNED_KEY_CONTROL_V1: u64 = 1 << 7;
 pub(crate) const UNSIGNED_KEY_CONTROL_CAPS: u64 =
     CAP_UNSIGNED_CONTROL_V1 | CAP_UNSIGNED_KEY_CONTROL_V1;
 /// Full Wave 2 capability bitmask advertised by this build.
@@ -997,6 +998,17 @@ impl KeyCache {
         }
     }
 
+    pub(crate) fn close_handshake_hold_if_due(&mut self, peer: PeerId, now: Instant) {
+        if let Some(state) = self.sessions.get_mut(&peer) {
+            if state.handshake_hold_until.is_some_and(|until| now >= until)
+                || state.is_wave2_confirmed(self.local_caps)
+            {
+                state.handshake_hold_done = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn close_handshake_hold(&mut self, peer: PeerId) {
         if let Some(state) = self.sessions.get_mut(&peer) {
             state.handshake_hold_done = true;
@@ -1431,6 +1443,9 @@ impl KeyCache {
             && !state.caps_pending
             && !state.caps_ack_pending
         {
+            // Until the peer has sent Capabilities it may be a genuine legacy
+            // peer: keep fast retries on Hello (`1, 2, 4, 8 s`) so a peer that
+            // lost our first Hello unblocks without extra Capabilities probes.
             let probe_hello = !state.caps_received;
             let retries = if probe_hello {
                 state.hello_retries
@@ -1453,6 +1468,10 @@ impl KeyCache {
                 }
                 state.caps_retries = state.caps_retries.saturating_add(1);
                 state.caps_last_sent_at = Some(now);
+                // The first retry repeats our confirmation echo, which heals a
+                // lost echo even against an unmodified peer. Later retries send
+                // `acked_peer_flags: None`, which asks a retry-aware peer to
+                // repeat its own echo.
                 let acked_peer_flags = (state.caps_retries == 1).then_some(state.peer_caps);
                 if acked_peer_flags.is_some() {
                     state.caps_ack_pending = true;
@@ -1464,6 +1483,9 @@ impl KeyCache {
                     acked_peer_flags,
                 });
             }
+            // After fast retries, peers that proved key-ref support (`hello_sent`
+            // and `hello_received`) receive at most three spaced re-probes (`+60 s`,
+            // `+10 min`, `+1 h`) with `acked_peer_flags: None`, then stop permanently.
             if state.hello_sent
                 && state.hello_received
                 && usize::from(state.caps_reprobes) < CAPS_REPROBE_DELAYS.len()

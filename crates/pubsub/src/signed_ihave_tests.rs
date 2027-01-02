@@ -2208,6 +2208,11 @@ async fn p1_5_signed_control_sent_diagnostic_reasons_cover_all_seven_buckets() {
 
 #[tokio::test]
 async fn p1_6_unsigned_key_control_in_sgcb_after_confirmation_and_07x_compat() {
+    assert_eq!(
+        super::key_cache::CAP_UNSIGNED_KEY_CONTROL_V1,
+        1 << 7,
+        "bit 6 remains reserved for CAP_KEY_DOMAIN_V1"
+    );
     let topic = TopicId::new([0xa6; 32]);
     let mut pair = HandshakePair::new([Duration::ZERO; 2]);
     // Restrict Node 1's inbound topic filter to `topic` only (Leaf mode) to prove
@@ -2525,5 +2530,260 @@ async fn p1_7_anti_entropy_digest_returns_response_capped_at_64_and_filters_both
             msg_ids: response_ids[60..].to_vec(),
         }],
         "Response arm must filter missing_ids through has_message() and request only the 4 unseen IDs"
+    );
+}
+
+#[tokio::test]
+async fn p1_5_delayed_iwant_critical_cap_saturation_never_strands_outstanding_iwants() {
+    let now = Instant::now();
+    let topic = TopicId::new([0xa8; 32]);
+    let local_key = test_signing_key();
+    let legacy_a = test_peer_id(91);
+    let legacy_b = test_peer_id(92);
+
+    let local_tr = RecordingTransport::new(local_key.peer_id());
+    local_tr.set_connected_peer_ids(vec![legacy_a, legacy_b]);
+    let local = PlumtreePubSub::new_with_task_control(
+        local_key.peer_id(),
+        Arc::clone(&local_tr),
+        local_key,
+        false,
+    );
+    setup_legacy_sg76_session(&local, &local_tr, legacy_a, 1, now);
+    setup_legacy_sg76_session(&local, &local_tr, legacy_b, 1, now);
+
+    let id_a = [0xd1; 32];
+    let id_b = [0xd2; 32];
+    local
+        .handle_ihave_admitted_at(legacy_a, topic, vec![id_a], now)
+        .await
+        .expect("ihave from legacy_a");
+    local
+        .handle_ihave_admitted_at(legacy_b, topic, vec![id_b], now)
+        .await
+        .expect("ihave from legacy_b");
+
+    let due_at = now + Duration::from_millis(800);
+    let send_path = local.send_path_context();
+    let empty_in_flight_peers = HashMap::new();
+
+    // 1. `max_due_grafts = 0` (`critical_cap` saturated before preparation):
+    // neither peer is popped from `pending_delayed_iwants` or claimed in `outstanding_iwants`.
+    let work_zero = PlumtreePubSub::prepare_wave2_flush_work(
+        &local.topics,
+        &local.transport,
+        &local.key_cache,
+        &local.stage_stats,
+        &send_path,
+        &local.confirmed_wave2_sessions,
+        &local.wave2_graft_timers_pending,
+        &local.delayed_iwants_pending,
+        &local.wave2_critical_ihave_pending,
+        &empty_in_flight_peers,
+        0,
+        due_at,
+        false,
+        1,
+    )
+    .await;
+    assert!(work_zero.due_delayed_iwants.is_empty());
+    assert_eq!(local.delayed_iwants_pending.load(Ordering::Acquire), 2);
+    {
+        let guard = local.topics.read_topic(&topic).await;
+        let state = guard.get(&topic).expect("topic state");
+        assert_eq!(state.pending_delayed_iwants.len(), 2);
+        assert!(
+            state.outstanding_iwants.is_empty(),
+            "saturated preparation must never leave retry_not_before: None claims in outstanding_iwants"
+        );
+    }
+
+    // 2. `max_due_grafts = 1`: budgets exactly 1 peer task, leaving the second peer
+    // armed in `pending_delayed_iwants` (and unclaimed in `outstanding_iwants`), AND
+    // if `spawn_wave2_work_into` itself hits `in_flight.len() >= critical_cap`, it rolls
+    // back that unspawned task cleanly!
+    let work_one = PlumtreePubSub::prepare_wave2_flush_work(
+        &local.topics,
+        &local.transport,
+        &local.key_cache,
+        &local.stage_stats,
+        &send_path,
+        &local.confirmed_wave2_sessions,
+        &local.wave2_graft_timers_pending,
+        &local.delayed_iwants_pending,
+        &local.wave2_critical_ihave_pending,
+        &empty_in_flight_peers,
+        1,
+        due_at,
+        false,
+        2,
+    )
+    .await;
+    assert_eq!(work_one.due_delayed_iwants.len(), 1);
+    assert_eq!(local.delayed_iwants_pending.load(Ordering::Acquire), 1);
+
+    let critical_cap = WAVE2_FLUSH_MAX_CONCURRENT_SENDS + 32;
+    let mut in_flight = tokio::task::JoinSet::new();
+    for _ in 0..critical_cap {
+        in_flight.spawn(async move {
+            std::future::pending::<()>().await;
+            Wave2SendCompletion::BatchSent {
+                peer: legacy_a,
+                topic_batches: Vec::new(),
+                sent: false,
+            }
+        });
+    }
+    let mut in_flight_normal_peers = HashMap::new();
+    let mut in_flight_normal_tasks = HashMap::new();
+    PlumtreePubSub::spawn_wave2_work_into(
+        &mut in_flight,
+        &mut in_flight_normal_peers,
+        &mut in_flight_normal_tasks,
+        &local.topics,
+        &local.delayed_iwants_pending,
+        &local.wave2_critical_ihave_pending,
+        &local.transport,
+        &local.key_cache,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.wave2_stats,
+        &local.egress_limiter,
+        &send_path,
+        work_one,
+    );
+    {
+        let guard = local.topics.read_topic(&topic).await;
+        let state = guard.get(&topic).expect("topic state");
+        assert!(
+            state.outstanding_iwants.is_empty(),
+            "cap-skipped DueDelayedIwantTask must roll back its outstanding_iwants claim"
+        );
+        assert_eq!(
+            state.pending_delayed_iwants.len(),
+            2,
+            "rolled-back delayed IWANT must return to pending_delayed_iwants"
+        );
+    }
+    assert_eq!(local.delayed_iwants_pending.load(Ordering::Acquire), 2);
+    in_flight.abort_all();
+    while in_flight.join_next().await.is_some() {}
+
+    // 3. Once `in_flight` capacity is free on the next tick, both delayed IWANTs fire!
+    let frames_before = local_tr.sent_frames().len();
+    local.drive_wave2_flush_at(due_at, false, 3).await;
+    assert_eq!(local.delayed_iwants_pending.load(Ordering::Acquire), 0);
+    assert_eq!(
+        local_tr.sent_frames().len() - frames_before,
+        2,
+        "both legacy peers must receive their delayed IWANT once capacity frees"
+    );
+
+    // 4. Opus B1 reproduction (> 96 due `(topic, peer)` pairs with occupied slots) +
+    // S1 reconnect check (generation 1 -> 2 after pulls are armed, before flush runs):
+    let total_topics = 150usize;
+    let occupied_slots = 10usize;
+    let remaining_slots = critical_cap - occupied_slots; // 86 < 96 < 150
+    let mut topics_150 = Vec::with_capacity(total_topics);
+    for i in 0..total_topics {
+        let mut t_bytes = [0u8; 32];
+        t_bytes[0] = 0xf0;
+        t_bytes[1..3].copy_from_slice(&(i as u16).to_le_bytes());
+        let t = TopicId::new(t_bytes);
+        topics_150.push(t);
+        let mut m_id = [0u8; 32];
+        m_id[0] = 0xe0;
+        m_id[1..3].copy_from_slice(&(i as u16).to_le_bytes());
+        local
+            .handle_ihave_admitted_at(legacy_a, t, vec![m_id], due_at)
+            .await
+            .expect("ihave across 150 topics");
+    }
+    assert_eq!(
+        local.delayed_iwants_pending.load(Ordering::Acquire),
+        total_topics
+    );
+    // Simulate peer reconnecting to generation 2 before `KeyCache` observes gen 2:
+    // `KeyCache` still holds gen 1 during `prepare_wave2_flush_work` stale sweep.
+    local_tr.set_session(legacy_a, 2);
+
+    let hold_expired = due_at + Duration::from_secs(2);
+    let work_86 = PlumtreePubSub::prepare_wave2_flush_work(
+        &local.topics,
+        &local.transport,
+        &local.key_cache,
+        &local.stage_stats,
+        &send_path,
+        &local.confirmed_wave2_sessions,
+        &local.wave2_graft_timers_pending,
+        &local.delayed_iwants_pending,
+        &local.wave2_critical_ihave_pending,
+        &empty_in_flight_peers,
+        remaining_slots,
+        hold_expired,
+        false,
+        4,
+    )
+    .await;
+    assert_eq!(
+        work_86.due_delayed_iwants.len(),
+        remaining_slots,
+        "S1 + B1: gen 1->2 reconnect must preserve held pulls and take exactly remaining_slots (86)"
+    );
+    assert_eq!(
+        local.delayed_iwants_pending.load(Ordering::Acquire),
+        total_topics - remaining_slots,
+        "remaining 64 due topics must stay armed in pending_delayed_iwants"
+    );
+    let mut claimed_after_86 = 0usize;
+    let mut pending_after_86 = 0usize;
+    for t in &topics_150 {
+        let guard = local.topics.read_topic(t).await;
+        let state = guard.get(t).expect("state");
+        claimed_after_86 += state.outstanding_iwants.len();
+        pending_after_86 += state.pending_delayed_iwants.len();
+    }
+    assert_eq!(claimed_after_86, remaining_slots);
+    assert_eq!(pending_after_86, total_topics - remaining_slots);
+
+    let sent_before_150 = local_tr.sent_frames().len();
+    let mut in_flight_86 = tokio::task::JoinSet::new();
+    PlumtreePubSub::spawn_wave2_work_into(
+        &mut in_flight_86,
+        &mut in_flight_normal_peers,
+        &mut in_flight_normal_tasks,
+        &local.topics,
+        &local.delayed_iwants_pending,
+        &local.wave2_critical_ihave_pending,
+        &local.transport,
+        &local.key_cache,
+        &local.signing_key,
+        &local.stage_stats,
+        &local.wave2_stats,
+        &local.egress_limiter,
+        &send_path,
+        work_86,
+    );
+    while let Some(done) = in_flight_86.join_next().await {
+        PlumtreePubSub::<RecordingTransport>::apply_wave2_send_completion(
+            &local.topics,
+            &local.wave2_graft_timers_pending,
+            &local.topic_peer_filter,
+            done.expect("join"),
+        )
+        .await;
+    }
+    assert_eq!(
+        local_tr.sent_frames().len() - sent_before_150,
+        remaining_slots
+    );
+
+    // Next tick drains the remaining 64 due topics so all 150 IWANTs are sent!
+    local.drive_wave2_flush_at(hold_expired, false, 5).await;
+    assert_eq!(local.delayed_iwants_pending.load(Ordering::Acquire), 0);
+    assert_eq!(
+        local_tr.sent_frames().len() - sent_before_150,
+        total_topics,
+        "all 150 due (topic, peer) delayed IWANTs must be sent across ticks with zero stranded claims"
     );
 }

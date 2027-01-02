@@ -10,10 +10,11 @@ use lru::LruCache;
 use saorsa_gossip_transport::AuthenticatedSession;
 use saorsa_gossip_types::{PeerId, TopicId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const WIRE_MARKER: &[u8; 6] = b"\xffSGKC\x03";
@@ -29,7 +30,7 @@ pub(crate) const CONTROL_DOMAIN: &str = "saorsa-gossip/key-cache-control/v1";
 pub(crate) const MAX_KEY_CACHE_CONTROL_BYTES: usize = 65_536;
 const CONTROL_MAGIC: [u8; 8] = *b"SGKEYC01";
 pub(crate) const KEY_BYTES: usize = 1_952;
-const SIGNATURE_BYTES: usize = 3_309;
+pub(crate) const SIGNATURE_BYTES: usize = 3_309;
 const MAX_CONTROL_ITEMS: usize = 32;
 const MAX_SESSIONS: usize = 1_024;
 const MAX_QUEUED_IDS_PER_SESSION: usize = 64;
@@ -81,10 +82,10 @@ pub(crate) const CAP_CONTENT_BOUND_MSG_ID: u64 = 1 << 3;
 pub(crate) const CAP_PRIORITY_HINT_V1: u64 = 1 << 4;
 pub(crate) const CAP_SINGLE_SIG_V1: u64 = 1 << 5;
 pub(crate) const SINGLE_SIG_SESSION_CAPS: u64 = CAP_SINGLE_SIG_V1 | CAP_CONTENT_BOUND_MSG_ID;
-// Bit 6 (`1 << 6`) is reserved for `CAP_KEY_DOMAIN_V1`.
+pub(crate) const CAP_KEY_DOMAIN_V1: u64 = 1 << 6;
 /// P1.6: carry post-confirmation `KeyCache` controls (`Ack`, `Request`,
-/// `Response`, and subsequent `Capabilities` — never `Hello`) unsigned inside
-/// `\xffSGCB\x01`.
+/// `Response`, domain-tagged variants, and subsequent `Capabilities` — never
+/// `Hello`) unsigned inside `\xffSGCB\x01`.
 pub(crate) const CAP_UNSIGNED_KEY_CONTROL_V1: u64 = 1 << 7;
 pub(crate) const UNSIGNED_KEY_CONTROL_CAPS: u64 =
     CAP_UNSIGNED_CONTROL_V1 | CAP_UNSIGNED_KEY_CONTROL_V1;
@@ -94,7 +95,107 @@ pub(crate) const LOCAL_WAVE2_CAPS: u64 = CAP_WIRE_PRUNE_GRAFT
     | CAP_UNSIGNED_CONTROL_V1
     | CAP_CONTENT_BOUND_MSG_ID
     | CAP_PRIORITY_HINT_V1
+    | CAP_KEY_DOMAIN_V1
     | CAP_UNSIGNED_KEY_CONTROL_V1;
+
+/// Hash domain binding a 32-byte key identifier to an ML-DSA-65 public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum KeyDomain {
+    /// Transport machine key ID (`SHA-256("AUTONOMI_PEER_ID_V2:" || pk)`).
+    TransportPeerV2,
+    /// Application agent key ID (`SHA-256(pk)`).
+    AgentSha256,
+}
+
+/// Domain-separated 32-byte reference to a `1,952`-byte ML-DSA-65 public key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KeyRef {
+    /// Hash domain used to derive `id` from the public key bytes.
+    pub domain: KeyDomain,
+    /// 32-byte digest of the public key under `domain`.
+    pub id: [u8; 32],
+}
+
+impl KeyRef {
+    /// Construct a domain-tagged 32-byte key reference.
+    pub const fn new(domain: KeyDomain, id: [u8; 32]) -> Self {
+        Self { domain, id }
+    }
+
+    /// Wrap a transport [`PeerId`] in [`KeyDomain::TransportPeerV2`].
+    pub const fn transport_peer_v2(peer_id: PeerId) -> Self {
+        Self {
+            domain: KeyDomain::TransportPeerV2,
+            id: peer_id.to_bytes(),
+        }
+    }
+
+    /// Wrap a 32-byte `SHA-256(pk)` agent ID in [`KeyDomain::AgentSha256`].
+    pub const fn agent_sha256(id: [u8; 32]) -> Self {
+        Self {
+            domain: KeyDomain::AgentSha256,
+            id,
+        }
+    }
+
+    /// Derive the canonical [`KeyRef`] for `public_key` under `domain`.
+    pub fn from_public_key(domain: KeyDomain, public_key: &[u8]) -> Self {
+        match domain {
+            KeyDomain::TransportPeerV2 => Self::transport_peer_v2(PeerId::from_pubkey(public_key)),
+            KeyDomain::AgentSha256 => {
+                let digest = Sha256::digest(public_key);
+                let mut id = [0u8; 32];
+                id.copy_from_slice(&digest);
+                Self { domain, id }
+            }
+        }
+    }
+
+    /// Verify that `public_key` is a `1,952`-byte ML-DSA-65 public key whose
+    /// digest under `self.domain` equals `self.id`.
+    pub fn matches(&self, public_key: &[u8]) -> bool {
+        public_key.len() == KEY_BYTES
+            && Self::from_public_key(self.domain, public_key).id == self.id
+    }
+}
+
+/// Cloneable handle to a [`PlumtreePubSub`](crate::PlumtreePubSub) instance's
+/// domain-separated key cache for synchronous [`InnerSignatureValidator`](crate::InnerSignatureValidator)
+/// lookups and verified key pre-warming.
+#[derive(Clone)]
+pub struct KeyCacheHandle {
+    inner: Arc<Mutex<KeyCache>>,
+}
+
+impl KeyCacheHandle {
+    pub(crate) fn new(inner: Arc<Mutex<KeyCache>>) -> Self {
+        Self { inner }
+    }
+
+    /// Resolve `key_ref` from the verified key cache, updating hit/miss counters.
+    pub fn lookup(&self, key_ref: KeyRef) -> Option<Arc<[u8]>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.lookup_arc_counted(key_ref))
+    }
+
+    /// Inspect `key_ref` in the verified key cache without mutating counters or LRU order.
+    pub fn peek(&self, key_ref: KeyRef) -> Option<Arc<[u8]>> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|cache| cache.lookup_arc_ref(key_ref))
+    }
+
+    /// Admit a verified `1,952`-byte ML-DSA-65 public key under `key_ref` if its
+    /// domain hash matches. Returns `false` and increments `hash_mismatches` otherwise.
+    pub fn insert_verified(&self, key_ref: KeyRef, public_key: Vec<u8>) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|mut cache| cache.note_verified_key_ref(key_ref, public_key, None))
+    }
+}
 
 pub(crate) fn has_priority_hint(bytes: &[u8]) -> bool {
     bytes.starts_with(PRIORITY_HINT_MARKER)
@@ -398,6 +499,15 @@ pub(crate) enum Control {
         flags: u64,
         acked_peer_flags: Option<u64>,
     },
+    DomainAck {
+        keys: Vec<KeyRef>,
+    },
+    DomainRequest {
+        keys: Vec<KeyRef>,
+    },
+    DomainResponse {
+        entries: Vec<(KeyRef, Vec<u8>)>,
+    },
 }
 
 pub(crate) fn encode_control(body: Control) -> Result<Bytes> {
@@ -442,8 +552,12 @@ pub(crate) fn preflight_unsigned_key_control(payload: &[u8]) -> Result<()> {
         "invalid key-cache control magic or version"
     );
     ensure!(
-        matches!(payload[9], 1..=4),
+        payload[9] != 0,
         "key-cache Hello must remain ML-DSA-65 signed"
+    );
+    ensure!(
+        matches!(payload[9], 1..=7),
+        "unknown unsigned key-cache control variant"
     );
     Ok(())
 }
@@ -473,6 +587,22 @@ fn validate_control(control: &Control) -> Result<()> {
             }
         }
         Control::Capabilities { .. } => {}
+        Control::DomainAck { keys } | Control::DomainRequest { keys } => {
+            ensure!(
+                !keys.is_empty() && keys.len() <= MAX_CONTROL_ITEMS,
+                "invalid key ID count"
+            );
+        }
+        Control::DomainResponse { entries } => {
+            ensure!(
+                !entries.is_empty() && entries.len() <= MAX_CONTROL_ITEMS,
+                "invalid response entry count"
+            );
+            for (key_ref, key) in entries {
+                ensure!(key.len() == KEY_BYTES, "invalid response key size");
+                ensure!(key_ref.matches(key), "response key ID hash mismatch");
+            }
+        }
     }
     Ok(())
 }
@@ -576,9 +706,10 @@ struct SessionState {
     /// once it confirms again.
     replay_adverts: bool,
     peer_caps: u64,
-    queued_acks: HashSet<PeerId>,
-    queued_requests: HashSet<PeerId>,
-    queued_responses: HashSet<PeerId>,
+    queued_acks: HashSet<KeyRef>,
+    queued_requests: HashSet<KeyRef>,
+    queued_responses: HashSet<KeyRef>,
+    pending_timeouts: u64,
     tokens: f64,
     last_refill: Instant,
 }
@@ -612,6 +743,7 @@ impl SessionState {
             queued_acks: HashSet::new(),
             queued_requests: HashSet::new(),
             queued_responses: HashSet::new(),
+            pending_timeouts: 0,
             tokens: CONTROL_BURST,
             last_refill: now,
         }
@@ -660,11 +792,11 @@ impl SessionState {
 }
 
 pub(crate) struct KeyCache {
-    resolved: LruCache<PeerId, Arc<[u8]>>,
-    acknowledged: LruCache<(PeerId, u64, PeerId), ()>,
-    announced_inbound: LruCache<(PeerId, u64, PeerId), ()>,
+    resolved: LruCache<KeyRef, Arc<[u8]>>,
+    acknowledged: LruCache<(PeerId, u64, KeyRef), ()>,
+    announced_inbound: LruCache<(PeerId, u64, KeyRef), ()>,
     sessions: HashMap<PeerId, SessionState>,
-    pending: HashMap<(PeerId, u64, PeerId), PendingKey>,
+    pending: HashMap<(PeerId, u64, KeyRef), PendingKey>,
     pending_frames: usize,
     pending_bytes: usize,
     local_caps: u64,
@@ -787,12 +919,24 @@ impl KeyCache {
     }
 
     pub(crate) fn supports_ref(&mut self, session: AuthenticatedSession, signer: PeerId) -> bool {
-        self.sessions.get(&session.peer).is_some_and(|state| {
-            state.generation == session.generation && state.hello_sent && state.hello_received
-        }) && self
-            .acknowledged
-            .get(&(session.peer, session.generation, signer))
-            .is_some()
+        self.supports_ref_key(session, KeyRef::transport_peer_v2(signer))
+    }
+
+    pub(crate) fn supports_ref_key(
+        &mut self,
+        session: AuthenticatedSession,
+        signer: KeyRef,
+    ) -> bool {
+        let domain_ok = signer.domain == KeyDomain::TransportPeerV2
+            || self.supports_cap(session, CAP_KEY_DOMAIN_V1);
+        domain_ok
+            && self.sessions.get(&session.peer).is_some_and(|state| {
+                state.generation == session.generation && state.hello_sent && state.hello_received
+            })
+            && self
+                .acknowledged
+                .get(&(session.peer, session.generation, signer))
+                .is_some()
     }
 
     pub(crate) fn supports_v3(&self, session: AuthenticatedSession) -> bool {
@@ -1090,6 +1234,15 @@ impl KeyCache {
     }
 
     pub(crate) fn acknowledge(&mut self, session: AuthenticatedSession, keys: &[PeerId]) {
+        let refs: Vec<KeyRef> = keys
+            .iter()
+            .copied()
+            .map(KeyRef::transport_peer_v2)
+            .collect();
+        self.acknowledge_refs(session, &refs);
+    }
+
+    pub(crate) fn acknowledge_refs(&mut self, session: AuthenticatedSession, keys: &[KeyRef]) {
         if self
             .sessions
             .get(&session.peer)
@@ -1108,22 +1261,32 @@ impl KeyCache {
         key: Vec<u8>,
         session: Option<AuthenticatedSession>,
     ) {
-        if key.len() != KEY_BYTES || PeerId::from_pubkey(&key) != key_id {
+        let _ = self.note_verified_key_ref(KeyRef::transport_peer_v2(key_id), key, session);
+    }
+
+    pub(crate) fn note_verified_key_ref(
+        &mut self,
+        key_ref: KeyRef,
+        key: Vec<u8>,
+        session: Option<AuthenticatedSession>,
+    ) -> bool {
+        if !key_ref.matches(&key) {
             self.stats.hash_mismatches = self.stats.hash_mismatches.saturating_add(1);
-            return;
+            return false;
         }
         if self
             .resolved
-            .get(&key_id)
+            .get(&key_ref)
             .is_none_or(|existing| existing.as_ref() != key.as_slice())
         {
-            if !self.resolved.contains(&key_id) && self.resolved.len() == self.resolved.cap().get()
+            if !self.resolved.contains(&key_ref) && self.resolved.len() == self.resolved.cap().get()
             {
                 self.stats.cache_evictions = self.stats.cache_evictions.saturating_add(1);
             }
-            self.resolved.put(key_id, Arc::from(key));
+            self.resolved.put(key_ref, Arc::from(key));
         }
-        self.queue_ack_for_session(key_id, session);
+        self.queue_ack_for_session(key_ref, session);
+        true
     }
 
     /// Wave 1 (#136): queue an Ack on the pre-verify duplicate path ONLY when
@@ -1136,21 +1299,39 @@ impl KeyCache {
         key: &[u8],
         session: Option<AuthenticatedSession>,
     ) {
+        self.note_duplicate_known_key_ref(KeyRef::transport_peer_v2(key_id), key, session);
+    }
+
+    pub(crate) fn note_duplicate_known_key_ref(
+        &mut self,
+        key_ref: KeyRef,
+        key: &[u8],
+        session: Option<AuthenticatedSession>,
+    ) {
         if key.len() != KEY_BYTES {
             return;
         }
-        let Some(cached) = self.resolved.peek(&key_id) else {
+        let Some(cached) = self.resolved.peek(&key_ref) else {
             return;
         };
         if cached.as_ref() != key {
             return;
         }
-        self.queue_ack_for_session(key_id, session);
+        self.queue_ack_for_session(key_ref, session);
     }
 
-    fn queue_ack_for_session(&mut self, key_id: PeerId, session: Option<AuthenticatedSession>) {
+    fn queue_ack_for_session(&mut self, key_ref: KeyRef, session: Option<AuthenticatedSession>) {
         if let Some(session) = session {
-            let announcement = (session.peer, session.generation, key_id);
+            if key_ref.domain != KeyDomain::TransportPeerV2
+                && self.sessions.get(&session.peer).is_some_and(|state| {
+                    state.generation == session.generation
+                        && ((self.local_caps & CAP_KEY_DOMAIN_V1) == 0
+                            || (state.caps_received && (state.peer_caps & CAP_KEY_DOMAIN_V1) == 0))
+                })
+            {
+                return;
+            }
+            let announcement = (session.peer, session.generation, key_ref);
             let novel = !self.announced_inbound.contains(&announcement);
             self.announced_inbound.put(announcement, ());
             if let Some(state) = self.sessions.get_mut(&session.peer) {
@@ -1158,33 +1339,35 @@ impl KeyCache {
                     && novel
                     && state.queued_acks.len() < MAX_QUEUED_IDS_PER_SESSION
                 {
-                    state.queued_acks.insert(key_id);
+                    state.queued_acks.insert(key_ref);
                 }
             }
         }
     }
 
-    /// Accept one `Control::Response` entry for `session`. An entry is
-    /// learnable only while this exact peer/session still has an outstanding
-    /// request for the key (a queued reference miss); anything else is
-    /// unsolicited, counted, and dropped without touching the resolved LRU,
-    /// so a peer cannot evict cached keys by spraying hash-valid entries.
-    pub(crate) fn note_response_key(
+    /// Accept one response entry for `session`, returning `Some(newly_inserted)`
+    /// when matched to an outstanding request or `None` when unsolicited/invalid.
+    pub(crate) fn note_response_key_ref(
         &mut self,
         session: AuthenticatedSession,
-        key_id: PeerId,
+        key_ref: KeyRef,
         key: Vec<u8>,
-    ) -> bool {
+    ) -> Option<bool> {
         if !self
             .pending
-            .contains_key(&(session.peer, session.generation, key_id))
+            .contains_key(&(session.peer, session.generation, key_ref))
         {
             self.stats.unsolicited_response_keys =
                 self.stats.unsolicited_response_keys.saturating_add(1);
-            return false;
+            return None;
         }
-        self.note_verified_key(key_id, key, None);
-        true
+        let existed = self.resolved.contains(&key_ref);
+        self.note_verified_key_ref(key_ref, key, None)
+            .then_some(!existed)
+    }
+
+    pub(crate) fn remove_unverified_ref(&mut self, key_ref: KeyRef) {
+        self.resolved.pop(&key_ref);
     }
 
     /// Count an inbound reference frame for a topic the local registry marks
@@ -1196,7 +1379,12 @@ impl KeyCache {
     }
 
     pub(crate) fn lookup(&mut self, key_id: PeerId) -> Option<Vec<u8>> {
-        let key = self.resolved.get(&key_id).map(|k| k.to_vec());
+        self.lookup_arc_counted(KeyRef::transport_peer_v2(key_id))
+            .map(|k| k.to_vec())
+    }
+
+    pub(crate) fn lookup_arc_counted(&mut self, key_ref: KeyRef) -> Option<Arc<[u8]>> {
+        let key = self.resolved.get(&key_ref).cloned();
         if key.is_some() {
             self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
         } else {
@@ -1208,12 +1396,25 @@ impl KeyCache {
     /// Share an existing verified `Arc<[u8]>` public-key allocation without
     /// mutating hit/miss stats (used by `CachedMessage` for verbatim repair).
     pub(crate) fn lookup_arc(&self, key_id: PeerId) -> Option<Arc<[u8]>> {
-        self.resolved.peek(&key_id).cloned()
+        self.lookup_arc_ref(KeyRef::transport_peer_v2(key_id))
+    }
+
+    pub(crate) fn lookup_arc_ref(&self, key_ref: KeyRef) -> Option<Arc<[u8]>> {
+        self.resolved.peek(&key_ref).cloned()
+    }
+
+    pub(crate) fn contains_ref(&self, key_ref: KeyRef) -> bool {
+        self.resolved.contains(&key_ref)
     }
 
     #[cfg(test)]
     pub(crate) fn evict_key(&mut self, key_id: PeerId) {
-        self.resolved.pop(&key_id);
+        self.evict_key_ref(KeyRef::transport_peer_v2(key_id));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evict_key_ref(&mut self, key_ref: KeyRef) {
+        self.resolved.pop(&key_ref);
     }
 
     pub(crate) fn queue_miss(
@@ -1223,7 +1424,27 @@ impl KeyCache {
         bytes: Bytes,
         now: Instant,
     ) -> bool {
+        self.queue_miss_ref(session, KeyRef::transport_peer_v2(key_id), bytes, now)
+    }
+
+    pub(crate) fn queue_miss_ref(
+        &mut self,
+        session: AuthenticatedSession,
+        key_ref: KeyRef,
+        bytes: Bytes,
+        now: Instant,
+    ) -> bool {
         self.expire(now);
+        if key_ref.domain != KeyDomain::TransportPeerV2 {
+            let domain_possible = self.sessions.get(&session.peer).is_some_and(|state| {
+                state.generation == session.generation
+                    && (self.local_caps & CAP_KEY_DOMAIN_V1) != 0
+                    && (!state.caps_received || (state.peer_caps & CAP_KEY_DOMAIN_V1) != 0)
+            });
+            if !domain_possible {
+                return false;
+            }
+        }
         let peer_frames = self
             .pending
             .iter()
@@ -1253,14 +1474,14 @@ impl KeyCache {
         }
         let entry = self
             .pending
-            .entry((session.peer, session.generation, key_id))
+            .entry((session.peer, session.generation, key_ref))
             .or_default();
         if !entry.requested {
             if let Some(state) = self.sessions.get_mut(&session.peer) {
                 if state.generation == session.generation
                     && state.queued_requests.len() < MAX_QUEUED_IDS_PER_SESSION
                 {
-                    state.queued_requests.insert(key_id);
+                    state.queued_requests.insert(key_ref);
                     entry.requested = true;
                 }
             }
@@ -1285,18 +1506,27 @@ impl KeyCache {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn take_pending(
         &mut self,
         session: AuthenticatedSession,
         key_id: PeerId,
     ) -> Vec<Bytes> {
-        let key = (session.peer, session.generation, key_id);
+        self.take_pending_ref(session, KeyRef::transport_peer_v2(key_id))
+    }
+
+    pub(crate) fn take_pending_ref(
+        &mut self,
+        session: AuthenticatedSession,
+        key_ref: KeyRef,
+    ) -> Vec<Bytes> {
+        let key = (session.peer, session.generation, key_ref);
         self.remove_pending(&key)
             .map(|v| v.frames.into_iter().map(|f| f.bytes).collect())
             .unwrap_or_default()
     }
 
-    fn remove_pending(&mut self, key: &(PeerId, u64, PeerId)) -> Option<PendingKey> {
+    fn remove_pending(&mut self, key: &(PeerId, u64, KeyRef)) -> Option<PendingKey> {
         let entry = self.pending.remove(key)?;
         self.pending_frames = self.pending_frames.saturating_sub(entry.frames.len());
         self.pending_bytes = self
@@ -1309,6 +1539,7 @@ impl KeyCache {
         let keys: Vec<_> = self.pending.keys().copied().collect();
         for key in keys {
             let mut empty = false;
+            let mut timed_out_for_session = 0u64;
             if let Some(entry) = self.pending.get_mut(&key) {
                 while entry.frames.front().is_some_and(|frame| {
                     now.saturating_duration_since(frame.received_at) >= PENDING_TTL
@@ -1317,9 +1548,18 @@ impl KeyCache {
                         self.pending_frames = self.pending_frames.saturating_sub(1);
                         self.pending_bytes = self.pending_bytes.saturating_sub(frame.bytes.len());
                         self.stats.pending_timeouts = self.stats.pending_timeouts.saturating_add(1);
+                        timed_out_for_session = timed_out_for_session.saturating_add(1);
                     }
                 }
                 empty = entry.frames.is_empty();
+            }
+            if timed_out_for_session > 0 {
+                if let Some(state) = self.sessions.get_mut(&key.0) {
+                    if state.generation == key.1 {
+                        state.pending_timeouts =
+                            state.pending_timeouts.saturating_add(timed_out_for_session);
+                    }
+                }
             }
             if empty {
                 self.pending.remove(&key);
@@ -1332,7 +1572,20 @@ impl KeyCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn session_pending_timeouts(&self, session: AuthenticatedSession) -> u64 {
+        self.sessions
+            .get(&session.peer)
+            .filter(|state| state.generation == session.generation)
+            .map_or(0, |state| state.pending_timeouts)
+    }
+
     pub(crate) fn queue_responses(&mut self, session: AuthenticatedSession, ids: &[PeerId]) {
+        let refs: Vec<KeyRef> = ids.iter().copied().map(KeyRef::transport_peer_v2).collect();
+        self.queue_response_refs(session, &refs);
+    }
+
+    pub(crate) fn queue_response_refs(&mut self, session: AuthenticatedSession, ids: &[KeyRef]) {
         if let Some(state) = self.sessions.get_mut(&session.peer) {
             if state.generation == session.generation {
                 for id in ids {
@@ -1352,6 +1605,7 @@ impl KeyCache {
         now: Instant,
     ) -> Option<Control> {
         self.expire(now);
+        let supports_domain = self.supports_cap(session, CAP_KEY_DOMAIN_V1);
         let state = self.sessions.get_mut(&session.peer)?;
         if state.generation != session.generation {
             return None;
@@ -1384,35 +1638,59 @@ impl KeyCache {
             }
             return None;
         }
-        if !state.queued_requests.is_empty() {
+        if has_eligible_refs(&state.queued_requests, supports_domain) {
             if !state.consume_token(now) {
                 return None;
             }
-            let key_ids = take_ids(&mut state.queued_requests);
+            let keys = take_refs(&mut state.queued_requests, supports_domain);
             self.stats.requests = self.stats.requests.saturating_add(1);
-            return Some(Control::Request { key_ids });
+            if keys.iter().all(|k| k.domain == KeyDomain::TransportPeerV2) {
+                return Some(Control::Request {
+                    key_ids: keys.into_iter().map(|k| PeerId::new(k.id)).collect(),
+                });
+            }
+            return Some(Control::DomainRequest { keys });
         }
-        if !state.queued_responses.is_empty() {
+        if has_eligible_refs(&state.queued_responses, supports_domain) {
+            state.queued_responses.retain(|k| self.resolved.contains(k));
+            if has_eligible_refs(&state.queued_responses, supports_domain) {
+                if !state.consume_token(now) {
+                    return None;
+                }
+                let keys = take_refs(&mut state.queued_responses, supports_domain);
+                let entries: Vec<(KeyRef, Vec<u8>)> = keys
+                    .into_iter()
+                    .filter_map(|id| self.resolved.get(&id).map(|key| (id, key.to_vec())))
+                    .collect();
+                if entries.is_empty() {
+                    return None;
+                }
+                self.stats.responses = self.stats.responses.saturating_add(1);
+                if entries
+                    .iter()
+                    .all(|(k, _)| k.domain == KeyDomain::TransportPeerV2)
+                {
+                    return Some(Control::Response {
+                        entries: entries
+                            .into_iter()
+                            .map(|(k, v)| (PeerId::new(k.id), v))
+                            .collect(),
+                    });
+                }
+                return Some(Control::DomainResponse { entries });
+            }
+        }
+        if has_eligible_refs(&state.queued_acks, supports_domain) {
             if !state.consume_token(now) {
                 return None;
             }
-            let key_ids = take_ids(&mut state.queued_responses);
-            let entries: Vec<_> = key_ids
-                .into_iter()
-                .filter_map(|id| self.resolved.get(&id).map(|key| (id, key.to_vec())))
-                .collect();
-            if entries.is_empty() {
-                return None;
+            let keys = take_refs(&mut state.queued_acks, supports_domain);
+            if keys.iter().all(|k| k.domain == KeyDomain::TransportPeerV2) {
+                return Some(Control::Ack {
+                    key_ids: keys.into_iter().map(|k| PeerId::new(k.id)).collect(),
+                });
             }
-            self.stats.responses = self.stats.responses.saturating_add(1);
-            return Some(Control::Response { entries });
-        }
-        if !state.queued_acks.is_empty() {
-            if !state.consume_token(now) {
-                return None;
-            }
-            let key_ids = take_ids(&mut state.queued_acks);
-            return Some(Control::Ack { key_ids });
+            return Some(Control::DomainAck { keys });
         }
         if self.local_caps != 0 && state.caps_ack_queued && !state.caps_ack_pending {
             if !state.consume_token(now) {
@@ -1549,21 +1827,44 @@ impl KeyCache {
             Control::Ack { key_ids } if !sent => {
                 for id in key_ids {
                     if state.queued_acks.len() < MAX_QUEUED_IDS_PER_SESSION {
-                        state.queued_acks.insert(*id);
+                        state.queued_acks.insert(KeyRef::transport_peer_v2(*id));
                     }
                 }
             }
             Control::Request { key_ids } if !sent => {
                 for id in key_ids {
                     if state.queued_requests.len() < MAX_QUEUED_IDS_PER_SESSION {
-                        state.queued_requests.insert(*id);
+                        state.queued_requests.insert(KeyRef::transport_peer_v2(*id));
                     }
                 }
             }
             Control::Response { entries } if !sent => {
                 for (id, _) in entries {
                     if state.queued_responses.len() < MAX_QUEUED_IDS_PER_SESSION {
-                        state.queued_responses.insert(*id);
+                        state
+                            .queued_responses
+                            .insert(KeyRef::transport_peer_v2(*id));
+                    }
+                }
+            }
+            Control::DomainAck { keys } if !sent => {
+                for key in keys {
+                    if state.queued_acks.len() < MAX_QUEUED_IDS_PER_SESSION {
+                        state.queued_acks.insert(*key);
+                    }
+                }
+            }
+            Control::DomainRequest { keys } if !sent => {
+                for key in keys {
+                    if state.queued_requests.len() < MAX_QUEUED_IDS_PER_SESSION {
+                        state.queued_requests.insert(*key);
+                    }
+                }
+            }
+            Control::DomainResponse { entries } if !sent => {
+                for (key, _) in entries {
+                    if state.queued_responses.len() < MAX_QUEUED_IDS_PER_SESSION {
+                        state.queued_responses.insert(*key);
                     }
                 }
             }
@@ -1615,8 +1916,18 @@ impl KeyCache {
     }
 }
 
-fn take_ids(ids: &mut HashSet<PeerId>) -> Vec<PeerId> {
-    let batch: Vec<_> = ids.iter().take(MAX_CONTROL_ITEMS).copied().collect();
+fn has_eligible_refs(ids: &HashSet<KeyRef>, allow_non_transport: bool) -> bool {
+    ids.iter()
+        .any(|key| allow_non_transport || key.domain == KeyDomain::TransportPeerV2)
+}
+
+fn take_refs(ids: &mut HashSet<KeyRef>, allow_non_transport: bool) -> Vec<KeyRef> {
+    let batch: Vec<_> = ids
+        .iter()
+        .filter(|key| allow_non_transport || key.domain == KeyDomain::TransportPeerV2)
+        .take(MAX_CONTROL_ITEMS)
+        .copied()
+        .collect();
     for id in &batch {
         ids.remove(id);
     }
@@ -1903,7 +2214,7 @@ mod tests {
                 .get_mut(&session.peer)
                 .expect("session")
                 .queued_acks
-                .insert(PeerId::new([i; 32]));
+                .insert(KeyRef::transport_peer_v2(PeerId::new([i; 32])));
             assert!(cache.next_control(session, now).is_some());
         }
         // Bucket is now empty until tokens refill at CONTROL_REFILL_PER_SEC (4/s).
@@ -1912,7 +2223,7 @@ mod tests {
             .get_mut(&session.peer)
             .expect("session")
             .queued_acks
-            .insert(PeerId::new([9; 32]));
+            .insert(KeyRef::transport_peer_v2(PeerId::new([9; 32])));
         assert!(cache.next_control(session, now).is_none());
         assert!(cache
             .next_control(session, now + Duration::from_millis(250))
@@ -2133,5 +2444,137 @@ mod tests {
         assert!(legacy.supports_v3(ls));
         assert!(!legacy.supports_cap(ls, CAP_WIRE_PRUNE_GRAFT));
         assert!(!legacy.has_any_wave2_peer());
+    }
+
+    #[test]
+    fn cap_key_domain_v1_reserves_bit_6_and_isolates_transport_and_agent_domains() {
+        assert_eq!(CAP_KEY_DOMAIN_V1, 1 << 6);
+        assert_eq!(CAP_UNSIGNED_KEY_CONTROL_V1, 1 << 7);
+        assert_ne!(LOCAL_WAVE2_CAPS & CAP_KEY_DOMAIN_V1, 0);
+
+        let pk = vec![0x5c; KEY_BYTES];
+        let transport_ref = KeyRef::from_public_key(KeyDomain::TransportPeerV2, &pk);
+        let agent_ref = KeyRef::from_public_key(KeyDomain::AgentSha256, &pk);
+        assert_ne!(transport_ref.id, agent_ref.id);
+        assert!(transport_ref.matches(&pk));
+        assert!(agent_ref.matches(&pk));
+        assert!(!KeyRef::new(KeyDomain::AgentSha256, transport_ref.id).matches(&pk));
+        assert!(!KeyRef::new(KeyDomain::TransportPeerV2, agent_ref.id).matches(&pk));
+
+        let mut cache = KeyCache::default();
+        assert!(cache.note_verified_key_ref(transport_ref, pk.clone(), None));
+        assert!(cache.lookup_arc_counted(transport_ref).is_some());
+        assert!(cache.lookup_arc_counted(agent_ref).is_none());
+        assert!(cache
+            .lookup_arc_counted(KeyRef::agent_sha256(transport_ref.id))
+            .is_none());
+
+        assert!(!cache.note_verified_key_ref(
+            KeyRef::agent_sha256(transport_ref.id),
+            pk.clone(),
+            None
+        ));
+        assert_eq!(cache.snapshot().hash_mismatches, 1);
+
+        assert!(cache.note_verified_key_ref(agent_ref, pk.clone(), None));
+        assert!(cache.lookup_arc_counted(agent_ref).is_some());
+        assert!(cache
+            .lookup_arc_counted(KeyRef::transport_peer_v2(PeerId::new(agent_ref.id)))
+            .is_none());
+
+        let req_wire = encode_control(Control::DomainRequest {
+            keys: vec![agent_ref],
+        })
+        .expect("encode domain request");
+        assert!(preflight_unsigned_key_control(&req_wire).is_ok());
+        assert!(matches!(
+            decode_control(&req_wire).expect("decode domain request"),
+            Control::DomainRequest { keys } if keys == vec![agent_ref]
+        ));
+
+        let resp_wire = encode_control(Control::DomainResponse {
+            entries: vec![(agent_ref, pk.clone())],
+        })
+        .expect("encode domain response");
+        assert!(preflight_unsigned_key_control(&resp_wire).is_ok());
+        assert!(decode_control(&resp_wire).is_ok());
+
+        let cross_domain_forged = postcard::to_stdvec(&ControlPayload {
+            magic: CONTROL_MAGIC,
+            version: 1,
+            body: Control::DomainResponse {
+                entries: vec![(KeyRef::agent_sha256(transport_ref.id), pk)],
+            },
+        })
+        .expect("forged payload");
+        assert!(decode_control(&cross_domain_forged)
+            .unwrap_err()
+            .to_string()
+            .contains("hash mismatch"));
+    }
+
+    fn test_now() -> Instant {
+        crate::TopicState::new().last_activity
+    }
+
+    #[test]
+    fn domain_controls_require_cap_key_domain_v1_confirmation() {
+        let now = test_now();
+        let pk = vec![0x3a; KEY_BYTES];
+        let agent_ref = KeyRef::from_public_key(KeyDomain::AgentSha256, &pk);
+        let mut cache = KeyCache::default();
+
+        // Peer without CAP_KEY_DOMAIN_V1 refuses AgentSha256 miss parking.
+        let s_old = session(20, 1);
+        let caps_no_domain = LOCAL_WAVE2_CAPS & !CAP_KEY_DOMAIN_V1;
+        cache.observe_session(s_old, now);
+        let h = cache.next_control(s_old, now).expect("hello");
+        cache.control_result(s_old, &h, true);
+        cache.received_hello(s_old);
+        let c = cache.next_control(s_old, now).expect("caps");
+        cache.control_result(s_old, &c, true);
+        cache
+            .received_capabilities(s_old, caps_no_domain, Some(LOCAL_WAVE2_CAPS))
+            .expect("old caps");
+        let ack = cache.next_control(s_old, now).expect("caps ack");
+        cache.control_result(s_old, &ack, true);
+        assert!(!cache.supports_cap(s_old, CAP_KEY_DOMAIN_V1));
+        assert!(!cache.queue_miss_ref(s_old, agent_ref, Bytes::from_static(b"sgss"), now));
+
+        // Peer with CAP_KEY_DOMAIN_V1 received (1-RTT window before confirmation echo)
+        // parks the frame and holds DomainRequest until Capabilities confirmation arrives.
+        let s_new = session(21, 1);
+        cache.observe_session(s_new, now);
+        let h = cache.next_control(s_new, now).expect("hello");
+        cache.control_result(s_new, &h, true);
+        cache.received_hello(s_new);
+        let c = cache.next_control(s_new, now).expect("caps");
+        cache.control_result(s_new, &c, true);
+        cache
+            .received_capabilities(s_new, LOCAL_WAVE2_CAPS, None)
+            .expect("peer caps unacked");
+        assert!(cache.can_accept_cap(s_new, CAP_KEY_DOMAIN_V1));
+        assert!(!cache.supports_cap(s_new, CAP_KEY_DOMAIN_V1));
+        assert!(cache.queue_miss_ref(s_new, agent_ref, Bytes::from_static(b"sgss"), now));
+        // Confirmation ack flushes first without blocked DomainRequest consuming tokens.
+        let caps_ack = cache.next_control(s_new, now).expect("caps ack first");
+        assert!(matches!(
+            caps_ack,
+            Control::Capabilities {
+                acked_peer_flags: Some(_),
+                ..
+            }
+        ));
+        cache.control_result(s_new, &caps_ack, true);
+        assert!(cache.next_control(s_new, now).is_none());
+
+        // Once peer echoes our caps, DomainRequest flushes immediately.
+        cache
+            .received_capabilities(s_new, LOCAL_WAVE2_CAPS, Some(LOCAL_WAVE2_CAPS))
+            .expect("peer confirms caps");
+        assert!(matches!(
+            cache.next_control(s_new, now),
+            Some(Control::DomainRequest { keys }) if keys == vec![agent_ref]
+        ));
     }
 }

@@ -46,8 +46,11 @@ mod topic_memory_tests;
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod topic_peer_filter_tests;
 
-pub use key_cache::KeyCacheSnapshot;
-pub use single_sig::{InnerSignatureValidator, InnerVerdict, SingleSigStatsSnapshot};
+pub use key_cache::{KeyCacheHandle, KeyCacheSnapshot, KeyDomain, KeyRef};
+pub use single_sig::{
+    is_timestamp_fresh, InnerSignatureValidator, InnerVerdict, SingleSigStatsSnapshot,
+    SINGLE_SIG_MAX_FUTURE_SKEW_SECS, SINGLE_SIG_MAX_PAST_AGE_SECS,
+};
 
 use crate::compat::PolicyTransport;
 use crate::timing::{
@@ -218,13 +221,16 @@ const MAX_IDONTWANT_ENTRIES_PER_TOPIC: usize = 4_096;
 /// v3 messages (`±5 min` past window, `+60 s` future clock-skew allowance).
 const CONTENT_BOUND_FRESHNESS_WINDOW_SECS: u64 = 300;
 const CONTENT_BOUND_MAX_FUTURE_SKEW_SECS: u64 = 60;
+const V3_SEEN_TTL_MARGIN_SECS: u64 = 60;
 
-/// Wave 2 (#137, P2c): seen-ID TTL strictly covering the entire signed
-/// freshness window (`300 s + 60 s = 360 s`) so no v3 message can expire from
-/// the seen cache while still accepted by the freshness window (up to
-/// `V3_SEEN_CACHE_CAPACITY / V3_SEEN_TTL_SECS ≈ 91 msg/s/topic` sustained).
-const V3_SEEN_TTL_SECS: u64 =
-    CONTENT_BOUND_FRESHNESS_WINDOW_SECS + CONTENT_BOUND_MAX_FUTURE_SKEW_SECS;
+/// Wave 2 (#137, P2c): seen-ID TTL strictly covering the entire `360 s`
+/// freshness window (`[-300 s, +60 s]`) plus a `60 s` multi-hop margin
+/// (`420 s`), so no v3 or SGSS message can expire from the seen cache while
+/// still inside its validity window (`≈ 78 msg/s/topic` sustained at
+/// `V3_SEEN_CACHE_CAPACITY`).
+const V3_SEEN_TTL_SECS: u64 = CONTENT_BOUND_FRESHNESS_WINDOW_SECS
+    + CONTENT_BOUND_MAX_FUTURE_SKEW_SECS
+    + V3_SEEN_TTL_MARGIN_SECS;
 
 /// Bounded capacity of lightweight 32-byte-ID-only v3 seen cache per topic
 /// (lazily allocated on first v3 message; 0 bytes for non-v3 topics).
@@ -235,6 +241,12 @@ const V3_SEEN_CACHE_CAPACITY: usize = 32_768;
 const SIGNER_DUP_BUCKET_CAPACITY: usize = 512;
 const SIGNER_DUP_BURST: f64 = 64.0;
 const SIGNER_DUP_REFILL_PER_SEC: f64 = 32.0;
+
+/// Per-peer token bucket bounding late outer-signature ML-DSA-65 verifications
+/// on mixed-mesh duplicates of `single_sig_only` cached messages.
+const SIG_UPGRADE_BUCKET_CAPACITY: usize = 512;
+const SIG_UPGRADE_BURST: f64 = 16.0;
+const SIG_UPGRADE_REFILL_PER_SEC: f64 = 8.0;
 
 /// Issue #42: single shared deadline bounding every task join in
 /// [`PlumtreePubSub::shutdown`]. A background task that misses it (e.g. a
@@ -5030,23 +5042,37 @@ struct SignerDupBucket {
 
 impl SignerDupBucket {
     fn new(now: Instant) -> Self {
+        Self::new_with_burst(now, SIGNER_DUP_BURST)
+    }
+
+    fn new_with_burst(now: Instant, burst: f64) -> Self {
         Self {
-            tokens: SIGNER_DUP_BURST,
+            tokens: burst,
             last_refill: now,
         }
     }
 
     fn allow(&mut self, now: Instant) -> bool {
+        self.allow_with_bounds(now, SIGNER_DUP_BURST, SIGNER_DUP_REFILL_PER_SEC)
+    }
+
+    fn allow_with_bounds(&mut self, now: Instant, burst: f64, refill_per_sec: f64) -> bool {
+        if !self.has_token_with_bounds(now, burst, refill_per_sec) {
+            return false;
+        }
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * SIGNER_DUP_REFILL_PER_SEC).min(SIGNER_DUP_BURST);
+        self.tokens = (self.tokens + elapsed * refill_per_sec).min(burst) - 1.0;
         self.last_refill = now;
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
         true
+    }
+
+    fn has_token_with_bounds(&self, now: Instant, burst: f64, refill_per_sec: f64) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        (self.tokens + elapsed * refill_per_sec).min(burst) >= 1.0
     }
 }
 
@@ -5693,8 +5719,8 @@ impl TopicState {
     }
 
     /// Wave 2 (#137, P2c): record a verified content-bound v3 `msg_id` in the
-    /// lazily-allocated 32-byte-ID-only seen cache (`V3_SEEN_TTL_SECS = 360 s`,
-    /// strictly covering the `300 s + 60 s` signed freshness window).
+    /// lazily-allocated 32-byte-ID-only seen cache (`V3_SEEN_TTL_SECS = 420 s`,
+    /// covering the `[-300 s, +60 s]` freshness window with `60 s` margin).
     fn record_v3_seen_id(&mut self, msg_id: MessageIdType, refused: bool, now: Instant) {
         self.v3_seen_ids
             .get_or_insert_with(|| LruCache::sparse(nonzero_capacity(V3_SEEN_CACHE_CAPACITY)))
@@ -5702,13 +5728,17 @@ impl TopicState {
     }
 
     fn has_live_v3_seen_id(&self, msg_id: &MessageIdType) -> bool {
+        self.has_live_v3_seen_id_at(msg_id, Instant::now())
+    }
+
+    fn has_live_v3_seen_id_at(&self, msg_id: &MessageIdType, now: Instant) -> bool {
         let Some(cache) = self.v3_seen_ids.as_ref() else {
             return false;
         };
         let ttl = Duration::from_secs(V3_SEEN_TTL_SECS);
         cache
             .peek(msg_id)
-            .is_some_and(|(seen_at, _)| seen_at.elapsed() < ttl)
+            .is_some_and(|(seen_at, _)| now.saturating_duration_since(*seen_at) < ttl)
     }
 
     /// Wave 2 (#137, P2c): per-authenticated-peer duplicate token bucket so
@@ -8927,8 +8957,11 @@ pub struct PlumtreePubSub<T: GossipTransport + 'static> {
     /// Per-[`MessageKind`] outer ML-DSA verify meters (attempts / failures /
     /// cumulative ns). Independent of [`Self::stage_stats`]; lock-free reads.
     verify_by_kind: Arc<PerKindVerifyMeter>,
-    /// Verified outer signer keys and negotiated per-session wire capability.
+    /// Verified outer/inner signer keys and negotiated per-session wire capability.
     key_cache: Arc<Mutex<key_cache::KeyCache>>,
+    /// Lazily allocated per-peer rate limiter bounding mixed-mesh outer-signature
+    /// upgrade verifications on duplicates of `single_sig_only` entries.
+    sig_upgrade_buckets: Mutex<Option<LruCache<PeerId, SignerDupBucket>>>,
     /// Last complete peer-score diagnostics snapshot.
     ///
     /// Diagnostics readers use `topics.try_read_all()` so they never block the
@@ -9193,6 +9226,29 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .lock()
             .map(|cache| cache.snapshot())
             .unwrap_or_default()
+    }
+
+    /// Non-generic handle to the domain-separated key cache for synchronous
+    /// [`InnerSignatureValidator`] lookups and key pre-warming.
+    pub fn key_cache_handle(&self) -> KeyCacheHandle {
+        KeyCacheHandle::new(Arc::clone(&self.key_cache))
+    }
+
+    /// Pre-warm or insert a verified `1,952`-byte ML-DSA-65 public key under
+    /// `key_ref` (`TransportPeerV2` or `AgentSha256`).
+    pub fn insert_verified_key(&self, key_ref: KeyRef, public_key: Vec<u8>) -> bool {
+        self.key_cache
+            .lock()
+            .is_ok_and(|mut cache| cache.note_verified_key_ref(key_ref, public_key, None))
+    }
+
+    /// Look up a verified `1,952`-byte ML-DSA-65 public key by domain-tagged
+    /// [`KeyRef`], updating cache hit/miss counters.
+    pub fn lookup_verified_key(&self, key_ref: KeyRef) -> Option<Arc<[u8]>> {
+        self.key_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.lookup_arc_counted(key_ref))
     }
 
     /// Snapshot of Wave 2 (#137) capability-gated wire counters.
@@ -10001,17 +10057,63 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     (Vec::new(), true)
                 }
                 key_cache::Control::Response { entries } => {
-                    let mut frames = Vec::new();
+                    let mut batches = Vec::new();
                     for (key_id, key) in entries {
-                        if cache.note_response_key(session, key_id, key) {
-                            frames.extend(cache.take_pending(session, key_id));
+                        let key_ref = KeyRef::transport_peer_v2(key_id);
+                        if let Some(newly_inserted) =
+                            cache.note_response_key_ref(session, key_ref, key)
+                        {
+                            let pending = cache.take_pending_ref(session, key_ref);
+                            if !pending.is_empty() {
+                                batches.push((key_ref, newly_inserted, pending));
+                            }
                         }
                     }
-                    (frames, false)
+                    (batches, false)
+                }
+                key_cache::Control::DomainAck { keys } => {
+                    if !cache.can_accept_cap(session, key_cache::CAP_KEY_DOMAIN_V1) {
+                        cache.malformed_control();
+                        anyhow::bail!(
+                            "domain key-cache control rejected: peer has not negotiated CAP_KEY_DOMAIN_V1"
+                        );
+                    }
+                    cache.acknowledge_refs(session, &keys);
+                    (Vec::new(), false)
+                }
+                key_cache::Control::DomainRequest { keys } => {
+                    if !cache.can_accept_cap(session, key_cache::CAP_KEY_DOMAIN_V1) {
+                        cache.malformed_control();
+                        anyhow::bail!(
+                            "domain key-cache control rejected: peer has not negotiated CAP_KEY_DOMAIN_V1"
+                        );
+                    }
+                    cache.queue_response_refs(session, &keys);
+                    (Vec::new(), true)
+                }
+                key_cache::Control::DomainResponse { entries } => {
+                    if !cache.can_accept_cap(session, key_cache::CAP_KEY_DOMAIN_V1) {
+                        cache.malformed_control();
+                        anyhow::bail!(
+                            "domain key-cache control rejected: peer has not negotiated CAP_KEY_DOMAIN_V1"
+                        );
+                    }
+                    let mut batches = Vec::new();
+                    for (key_ref, key) in entries {
+                        if let Some(newly_inserted) =
+                            cache.note_response_key_ref(session, key_ref, key)
+                        {
+                            let pending = cache.take_pending_ref(session, key_ref);
+                            if !pending.is_empty() {
+                                batches.push((key_ref, newly_inserted, pending));
+                            }
+                        }
+                    }
+                    (batches, false)
                 }
             };
             let confirmed_now = !was_confirmed && cache.is_session_wave2_confirmed(session);
-            (frames, wake, confirmed_now)
+            (frames, wake || confirmed_now, confirmed_now)
         };
         if wake_control_flusher {
             self.key_cache_control_notify.notify_one();
@@ -10022,12 +10124,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if replay_adverts {
             self.replay_local_adverts(from).await;
         }
-        for frame in replay {
-            let success = Box::pin(self.dispatch_message(from, Some(session), frame))
-                .await
-                .is_ok();
-            if let Ok(mut cache) = self.key_cache.lock() {
-                cache.replay_result(success);
+        for (key_ref, newly_inserted, frames) in replay {
+            let mut any_ok = false;
+            for frame in frames {
+                let success = Box::pin(self.dispatch_message(from, Some(session), frame))
+                    .await
+                    .is_ok();
+                any_ok |= success;
+                if let Ok(mut cache) = self.key_cache.lock() {
+                    cache.replay_result(success);
+                }
+            }
+            if newly_inserted && !any_ok {
+                if let Ok(mut cache) = self.key_cache.lock() {
+                    cache.remove_unverified_ref(key_ref);
+                }
             }
         }
         Ok(())
@@ -10241,8 +10352,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .key_cache
                 .lock()
                 .is_ok_and(|mut cache| cache.confirm_from_authenticated_control_batch(session));
-            if newly_confirmed && self.delayed_iwants_pending.load(Ordering::Acquire) > 0 {
-                self.critical_flush_notify.notify_one();
+            if newly_confirmed {
+                self.key_cache_control_notify.notify_one();
+                if self.delayed_iwants_pending.load(Ordering::Acquire) > 0 {
+                    self.critical_flush_notify.notify_one();
+                }
             }
             self.wave2_stats
                 .unsigned_control_batches_received
@@ -10349,7 +10463,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     let Some(key) = key else {
                         if let Ok(mut cache) = self.key_cache.lock() {
                             cache.record_inbound(true, data.len());
-                            cache.queue_miss(session, key_id, data.clone(), Instant::now());
+                            if cache.queue_miss(session, key_id, data.clone(), Instant::now()) {
+                                self.key_cache_control_notify.notify_one();
+                            }
                         }
                         return Ok(());
                     };
@@ -10795,6 +10911,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             stage_stats: Arc::new(PubSubStageStats::default()),
             verify_by_kind: Arc::new(PerKindVerifyMeter::default()),
             key_cache,
+            sig_upgrade_buckets: Mutex::new(None),
             peer_score_snapshot: Arc::new(StdRwLock::new(Arc::new(Vec::new()))),
             topic_cache_snapshot: Arc::new(StdRwLock::new(Arc::new(Vec::new()))),
             outbound_budgets: Arc::new(PeerOutboundBudgets::default()),
@@ -13748,6 +13865,145 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         self.handle_eager_admitted(from, topic, message, None).await
     }
 
+    fn has_sig_upgrade_budget(&self, from: PeerId, now: Instant) -> bool {
+        let Ok(mut guard) = self.sig_upgrade_buckets.lock() else {
+            return false;
+        };
+        let Some(buckets) = guard.as_mut() else {
+            return true;
+        };
+        buckets.peek(&from).is_none_or(|bucket| {
+            bucket.has_token_with_bounds(now, SIG_UPGRADE_BURST, SIG_UPGRADE_REFILL_PER_SEC)
+        })
+    }
+
+    fn allow_sig_upgrade_from_peer(&self, from: PeerId, now: Instant) -> bool {
+        let Ok(mut guard) = self.sig_upgrade_buckets.lock() else {
+            return false;
+        };
+        let buckets = guard
+            .get_or_insert_with(|| LruCache::sparse(nonzero_capacity(SIG_UPGRADE_BUCKET_CAPACITY)));
+        if let Some(bucket) = buckets.get_mut(&from) {
+            return bucket.allow_with_bounds(now, SIG_UPGRADE_BURST, SIG_UPGRADE_REFILL_PER_SEC);
+        }
+        let mut bucket = SignerDupBucket::new_with_burst(now, SIG_UPGRADE_BURST);
+        let allowed = bucket.allow_with_bounds(now, SIG_UPGRADE_BURST, SIG_UPGRADE_REFILL_PER_SEC);
+        buckets.put(from, bucket);
+        allowed
+    }
+
+    fn has_non_single_sig_peer_for_message(
+        &self,
+        topic: &TopicId,
+        state: &TopicState,
+        msg_id: &MessageIdType,
+        from: PeerId,
+        now: Instant,
+    ) -> bool {
+        let needs_signed = |peer: PeerId| {
+            peer != from
+                && !state.is_peer_excluded_from_ihave(msg_id, peer, now)
+                && self.peer_can_receive_v3_header(peer)
+                && !self.single_sig_servable(topic, peer)
+        };
+        if state
+            .eager_peers
+            .iter()
+            .chain(state.lazy_peers.iter())
+            .copied()
+            .any(needs_signed)
+        {
+            return true;
+        }
+        let session_peers: Vec<PeerId> = self
+            .key_cache
+            .lock()
+            .map(|cache| {
+                cache
+                    .sessions()
+                    .into_iter()
+                    .map(|session| session.peer)
+                    .collect()
+            })
+            .unwrap_or_default();
+        session_peers.into_iter().any(needs_signed)
+    }
+
+    fn apply_cached_single_sig_upgrade(
+        &self,
+        state: &mut TopicState,
+        from: PeerId,
+        header: MessageHeader,
+        origin_auth: CachedOriginAuth,
+        now: Instant,
+    ) -> bool {
+        let topic = header.topic;
+        let msg_id = header.msg_id;
+        let upgraded = state
+            .message_cache
+            .lru
+            .get_mut(&msg_id)
+            .is_some_and(|entry| {
+                if !entry.message.single_sig_only
+                    || entry.message.dropped
+                    || entry.message.origin_auth.is_some()
+                {
+                    return false;
+                }
+                entry.message.header = header;
+                entry.message.origin_auth = Some(origin_auth);
+                entry.message.single_sig_only = false;
+                true
+            });
+        if !upgraded {
+            return false;
+        }
+        self.transport.single_sig.record_upgraded();
+        let is_non_sgss_v3 = |peer: PeerId, state: &TopicState| {
+            peer != from
+                && !state.is_peer_excluded_from_ihave(&msg_id, peer, now)
+                && self.peer_can_receive_v3_header(peer)
+                && !self.single_sig_servable(&topic, peer)
+        };
+        let advertised_to_clear: Vec<PeerId> = state
+            .ihave_advertised
+            .get(&msg_id)
+            .map(|advertised| {
+                advertised
+                    .iter()
+                    .copied()
+                    .filter(|&peer| is_non_sgss_v3(peer, state))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let newly_servable_eager: Vec<PeerId> = state
+            .eager_peers
+            .iter()
+            .copied()
+            .filter(|&peer| is_non_sgss_v3(peer, state))
+            .collect();
+        let has_newly_servable_lazy = state
+            .lazy_peers
+            .iter()
+            .copied()
+            .any(|peer| is_non_sgss_v3(peer, state));
+        if !advertised_to_clear.is_empty() {
+            if let Some(advertised) = state.ihave_advertised.get_mut(&msg_id) {
+                for peer in advertised_to_clear {
+                    advertised.remove(&peer);
+                }
+            }
+        }
+        if !newly_servable_eager.is_empty() {
+            state.queue_lazy_withheld(msg_id, &newly_servable_eager, true);
+        }
+        if has_newly_servable_lazy && !state.pending_ihave.contains(&msg_id) {
+            let dropped = state.push_pending_ihave(msg_id);
+            self.stage_stats.record_pending_ihave_dropped(dropped);
+        }
+        true
+    }
+
     async fn handle_single_sig_frame(
         &self,
         from: PeerId,
@@ -13790,8 +14046,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             signature: Vec::new(),
             public_key: Vec::new(),
         };
-        self.handle_eager_authenticated(from, topic, message, session, Some(validator))
-            .await
+        self.handle_eager_authenticated(
+            from,
+            topic,
+            message,
+            session,
+            Some((validator, data.clone())),
+        )
+        .await
     }
 
     async fn handle_eager_admitted(
@@ -13811,7 +14073,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         topic: TopicId,
         message: GossipMessage,
         session: Option<saorsa_gossip_transport::AuthenticatedSession>,
-        inner_validator: Option<Arc<dyn InnerSignatureValidator>>,
+        inner_validator: Option<(Arc<dyn InnerSignatureValidator>, Bytes)>,
     ) -> Result<()> {
         let single_sig_only = inner_validator.is_some();
         anyhow::ensure!(
@@ -13918,26 +14180,83 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             // when the frame is novel and reaches the post-verify
             // dedupe/cache insert below, which keeps its own double-checked
             // re-check under the write lock.
+            let probe_now = Instant::now();
+            let probe_now_secs = Self::current_unix_secs();
             let lock_started = Instant::now();
             let topics = self.topics.read_topic(&topic).await;
             self.record_stage(PubSubStage::DedupeLockAcquireRead, lock_started);
-            let (duplicate, payload_replay) = topics.get(&topic).map_or((false, false), |state| {
-                let dup = state.has_message(&msg_id);
-                let replay = !dup
-                    && message
-                        .payload
-                        .as_deref()
-                        .is_some_and(|p| state.has_live_payload_replay(p));
-                (dup, replay)
-            });
+            let (duplicate, payload_replay, upgrade_candidate) =
+                topics.get(&topic).map_or((false, false, false), |state| {
+                    let dup = state.has_message(&msg_id);
+                    let replay = !dup
+                        && message
+                            .payload
+                            .as_deref()
+                            .is_some_and(|p| state.has_live_payload_replay(p));
+                    let upgrade = dup
+                        && !single_sig_only
+                        && is_v3
+                        && message.signature.len() == key_cache::SIGNATURE_BYTES
+                        && message.public_key.len() == key_cache::KEY_BYTES
+                        && message.header.created_at_secs.is_some_and(|created_at| {
+                            single_sig::is_timestamp_fresh(created_at, probe_now_secs)
+                        })
+                        && state.message_cache.lru.peek(&msg_id).is_some_and(|entry| {
+                            entry.message.single_sig_only
+                                && !entry.message.dropped
+                                && entry.message.origin_auth.is_none()
+                                && message
+                                    .payload
+                                    .as_deref()
+                                    .is_some_and(|p| entry.message.payload.as_ref() == p)
+                        })
+                        && self.has_sig_upgrade_budget(from, probe_now)
+                        && self.has_non_single_sig_peer_for_message(
+                            &topic, state, &msg_id, from, probe_now,
+                        );
+                    (dup, replay, upgrade)
+                });
             drop(topics);
             if duplicate {
-                // Wave 1 (#136): ACK an already-verified signer key on the
-                // duplicate path without learning unverified keys or spending
-                // ML-DSA verification CPU.
-                if !single_sig_only {
-                    self.note_duplicate_inbound_key(&message, session);
-                }
+                let verified_upgrade = if upgrade_candidate {
+                    let now_secs = Self::current_unix_secs();
+                    let header_fresh = message.header.created_at_secs.is_some_and(|created_at| {
+                        single_sig::is_timestamp_fresh(created_at, now_secs)
+                    });
+                    if header_fresh && self.allow_sig_upgrade_from_peer(from, Instant::now()) {
+                        if !self.verify_message_signature(&message) {
+                            warn!(
+                                peer_id = %LogPeerId::from(from),
+                                msg_id = ?msg_id,
+                                "Invalid outer signature on duplicate v3 upgrade, dropping"
+                            );
+                            self.peer_scoring.record_invalid_message(topic, from);
+                            return Err(anyhow!("Invalid signature on duplicate v3 upgrade"));
+                        }
+                        let signer = PeerId::from_pubkey(&message.public_key);
+                        self.note_verified_inbound_key_from(signer, &message, session);
+                        Some((
+                            message.header.clone(),
+                            CachedOriginAuth {
+                                signature: message.signature.clone(),
+                                public_key: self.intern_pubkey(&message.public_key),
+                            },
+                        ))
+                    } else {
+                        if !single_sig_only {
+                            self.note_duplicate_inbound_key(&message, session);
+                        }
+                        None
+                    }
+                } else {
+                    // Wave 1 (#136): ACK an already-verified signer key on the
+                    // duplicate path without learning unverified keys or spending
+                    // ML-DSA verification CPU.
+                    if !single_sig_only {
+                        self.note_duplicate_inbound_key(&message, session);
+                    }
+                    None
+                };
                 let lock_started = Instant::now();
                 let mut topics = self.topics.write_topic(&topic).await;
                 self.record_stage(PubSubStage::DedupeLockAcquire, lock_started);
@@ -13953,6 +14272,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     .filter(|state| state.has_message(&msg_id))
                 {
                     let now = Instant::now();
+                    if let Some((upgraded_header, upgraded_auth)) = verified_upgrade {
+                        self.apply_cached_single_sig_upgrade(
+                            state,
+                            from,
+                            upgraded_header,
+                            upgraded_auth,
+                            now,
+                        );
+                    }
                     if !state.allow_duplicate_from_peer(from, now) {
                         // Still emit at most 1/s wire PRUNE so a fast asymmetric
                         // duplicate stream gets pruned even while rate-limited.
@@ -14081,8 +14409,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
         // Wave 2 (#137, P2c): enforce the signed freshness window on novel v3
         // content-bound EAGER frames before spending ML-DSA-65 verification
-        // CPU. `v3_seen_ids` retains seen IDs for `V3_SEEN_TTL_SECS` (360 s),
-        // strictly covering `[now - 300 s, now + 60 s]`.
+        // CPU. `v3_seen_ids` retains seen IDs for `V3_SEEN_TTL_SECS` (420 s),
+        // covering `[now - 300 s, now + 60 s]` with a `60 s` safety margin.
         if is_v3 && !single_sig_only {
             let created_at = message
                 .header
@@ -14109,12 +14437,40 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
         }
 
-        let signer = if let Some(validator) = inner_validator.as_ref() {
-            let verdict = validator.verify(&topic, message.payload.as_deref().unwrap_or(&[]));
+        let signer = if let Some((validator, raw_single_sig)) = inner_validator.as_ref() {
+            let payload_slice = message.payload.as_deref().unwrap_or(&[]);
+            let mut verdict = validator.verify(&topic, payload_slice);
+            if let InnerVerdict::UnknownKey(key_ref) = verdict {
+                let already_resolved = self
+                    .key_cache
+                    .lock()
+                    .is_ok_and(|cache| cache.contains_ref(key_ref));
+                if already_resolved {
+                    verdict = validator.verify(&topic, payload_slice);
+                }
+            }
             match verdict {
                 InnerVerdict::Valid { origin } => {
                     self.transport.single_sig.record_accepted();
                     PeerId::new(origin)
+                }
+                InnerVerdict::UnknownKey(key_ref) => {
+                    if let Some(session) = session {
+                        let parked = self.key_cache.lock().is_ok_and(|mut cache| {
+                            cache.record_inbound(true, raw_single_sig.len());
+                            cache.queue_miss_ref(
+                                session,
+                                key_ref,
+                                raw_single_sig.clone(),
+                                Instant::now(),
+                            )
+                        });
+                        if parked {
+                            self.transport.single_sig.record_parked();
+                            self.key_cache_control_notify.notify_one();
+                        }
+                    }
+                    return Ok(());
                 }
                 InnerVerdict::Invalid => {
                     warn!(peer_id = %LogPeerId::from(from), msg_id = ?msg_id, "Invalid inner signature on single-signature frame, dropping");
@@ -14151,6 +14507,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .filter(|state| state.has_message(&msg_id))
         {
             let now = Instant::now();
+            if !single_sig_only
+                && is_v3
+                && self.has_non_single_sig_peer_for_message(&topic, state, &msg_id, from, now)
+            {
+                self.apply_cached_single_sig_upgrade(
+                    state,
+                    from,
+                    message.header.clone(),
+                    CachedOriginAuth {
+                        signature: message.signature.clone(),
+                        public_key: self.intern_pubkey(&message.public_key),
+                    },
+                    now,
+                );
+            }
             if !state.allow_duplicate_from_peer(from, now) {
                 let send_wire_prune = state.should_send_wire_prune_for_duplicate_at(from, now);
                 self.wave2_stats
@@ -22291,6 +22662,10 @@ mod tests {
         /// All recorded outbound frames, in send order (#59).
         pub(super) fn sent_frames(&self) -> Vec<(PeerId, GossipStreamType, Bytes)> {
             self.frames.lock().expect("sent frames lock").clone()
+        }
+
+        pub(super) fn clear_sent(&self) {
+            self.frames.lock().expect("sent frames lock").clear();
         }
 
         /// Outbound frames of one wire kind to one peer (#59).

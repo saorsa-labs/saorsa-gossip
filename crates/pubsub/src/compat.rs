@@ -1075,7 +1075,10 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         }
         let raw = crate::single_sig::split_raw_eager(bytes)?;
         let topic = raw.header.topic;
+        // Single-hop target-only frames (`ttl <= 1`) must retain their
+        // authenticated `MessageHeader` so recipients enforce non-forwarding.
         if raw.header.version != 3
+            || raw.header.ttl <= 1
             || !self.single_sig.is_eligible(&topic)
             || self.migration.registered(topic)
         {

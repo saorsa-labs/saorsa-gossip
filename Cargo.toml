@@ -19,7 +19,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.7.10"
+version = "0.8.0"
 edition = "2021"
 authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
 license = "MIT OR Apache-2.0"
@@ -85,7 +85,8 @@ saorsa-pqc = "0.5.2"
 # standby-relay, and off-path matching fix + tokio >= 1.53 (ant-quic #406).
 # 0.37.2: Easy-to-Hard linear-delta symmetric port-spray fixes caught by Phase 4
 # Linux netns NAT-matrix testing (ant-quic #407).
-ant-quic = "=0.37.2"
+# 0.38.1: P1.1 connection efficiency and privacy hardening (ant-quic #469) + #470 cleanup.
+ant-quic = "=0.38.1"
 
 # Shared transport layer
 
@@ -107,17 +108,17 @@ tracing = "0.1"
 # We'll need delta-CRDT implementations
 
 # Internal crates (keep versions in sync automatically)
-saorsa-gossip-types = { version = "0.7.10", path = "crates/types" }
-saorsa-gossip-transport = { version = "0.7.10", path = "crates/transport" }
-saorsa-gossip-membership = { version = "0.7.10", path = "crates/membership" }
-saorsa-gossip-pubsub = { version = "0.7.10", path = "crates/pubsub" }
-saorsa-gossip-presence = { version = "0.7.10", path = "crates/presence" }
-saorsa-gossip-crdt-sync = { version = "0.7.10", path = "crates/crdt-sync" }
-saorsa-gossip-groups = { version = "0.7.10", path = "crates/groups" }
-saorsa-gossip-identity = { version = "0.7.10", path = "crates/identity" }
-saorsa-gossip-coordinator = { version = "0.7.10", path = "crates/coordinator" }
-saorsa-gossip-rendezvous = { version = "0.7.10", path = "crates/rendezvous" }
-saorsa-gossip-runtime = { version = "0.7.10", path = "crates/runtime" }
+saorsa-gossip-types = { version = "0.8.0", path = "crates/types" }
+saorsa-gossip-transport = { version = "0.8.0", path = "crates/transport" }
+saorsa-gossip-membership = { version = "0.8.0", path = "crates/membership" }
+saorsa-gossip-pubsub = { version = "0.8.0", path = "crates/pubsub" }
+saorsa-gossip-presence = { version = "0.8.0", path = "crates/presence" }
+saorsa-gossip-crdt-sync = { version = "0.8.0", path = "crates/crdt-sync" }
+saorsa-gossip-groups = { version = "0.8.0", path = "crates/groups" }
+saorsa-gossip-identity = { version = "0.8.0", path = "crates/identity" }
+saorsa-gossip-coordinator = { version = "0.8.0", path = "crates/coordinator" }
+saorsa-gossip-rendezvous = { version = "0.8.0", path = "crates/rendezvous" }
+saorsa-gossip-runtime = { version = "0.8.0", path = "crates/runtime" }
 
 # Testing
 proptest = "1.4"

@@ -76,6 +76,9 @@ pub(crate) enum HopControlOp {
         topic: TopicId,
         missing_ids: Vec<[u8; 32]>,
     },
+    /// Post-confirmation `KeyCache` control payload (`Ack`, `Request`,
+    /// `Response`, or subsequent `Capabilities` — never `Hello`).
+    KeyControl { payload: Vec<u8> },
 }
 
 impl HopControlOp {
@@ -88,6 +91,7 @@ impl HopControlOp {
             | Self::IDontWant { topic, .. }
             | Self::AntiEntropyDigest { topic, .. }
             | Self::AntiEntropyResponse { topic, .. } => *topic,
+            Self::KeyControl { .. } => key_cache::control_topic(),
         }
     }
 
@@ -101,6 +105,7 @@ impl HopControlOp {
             Self::AntiEntropyDigest { .. } | Self::AntiEntropyResponse { .. } => {
                 MessageKind::AntiEntropy
             }
+            Self::KeyControl { .. } => MessageKind::Ping,
         }
     }
 
@@ -112,6 +117,7 @@ impl HopControlOp {
             Self::Graft { .. } => "GRAFT",
             Self::IDontWant { .. } => "IDONTWANT",
             Self::AntiEntropyDigest { .. } | Self::AntiEntropyResponse { .. } => "ANTI_ENTROPY",
+            Self::KeyControl { .. } => "KEY_CACHE_CONTROL",
         }
     }
 
@@ -126,6 +132,7 @@ impl HopControlOp {
             Self::AntiEntropyResponse { missing_ids, .. } => 34 + missing_ids.len() * 32,
             Self::Prune { .. } => 33,
             Self::Graft { msg_id, .. } => 34 + if msg_id.is_some() { 32 } else { 0 },
+            Self::KeyControl { payload } => 4 + payload.len(),
         }
     }
 }
@@ -202,6 +209,17 @@ fn preflight_control_batch_body(
     let mut total_ids: usize = 0;
     for _ in 0..op_count {
         let variant = take_varint(&mut rest)?;
+        if variant == 7 {
+            let payload_len = take_varint(&mut rest)?;
+            ensure!(
+                (1..=key_cache::MAX_KEY_CACHE_CONTROL_BYTES).contains(&payload_len),
+                "invalid unsigned key-cache control payload size"
+            );
+            let payload_bytes = take_bytes(&mut rest, payload_len)?;
+            key_cache::preflight_unsigned_key_control(payload_bytes)?;
+            check_topic(reserved)?;
+            continue;
+        }
         let topic_slice = take_bytes(&mut rest, 32)?;
         ensure!(
             topic_slice != reserved.as_bytes(),
@@ -264,6 +282,15 @@ pub(crate) fn encode_control_batch(ops: Vec<HopControlOp>) -> Result<Bytes> {
     let reserved = key_cache::control_topic();
     let mut total_ids: usize = 0;
     for op in &ops {
+        if let HopControlOp::KeyControl { payload } = op {
+            key_cache::preflight_unsigned_key_control(payload)?;
+            let ctrl = key_cache::decode_control(payload)?;
+            ensure!(
+                !matches!(ctrl, key_cache::Control::Hello { .. }),
+                "key-cache Hello must remain ML-DSA-65 signed"
+            );
+            continue;
+        }
         ensure!(
             op.topic() != reserved,
             "key-cache control topic must remain ML-DSA-65 signed"
@@ -291,7 +318,7 @@ pub(crate) fn encode_control_batch(ops: Vec<HopControlOp>) -> Result<Bytes> {
                     total_ids = total_ids.saturating_add(1);
                 }
             }
-            HopControlOp::Prune { .. } => {}
+            HopControlOp::Prune { .. } | HopControlOp::KeyControl { .. } => {}
         }
         ensure!(
             total_ids <= MAX_TOTAL_IDS_PER_BATCH,
@@ -420,5 +447,72 @@ mod tests {
         forged.extend_from_slice(&[9u8; 32]); // topic
         forged.extend_from_slice(&[0xff, 0xff, 0xff, 0x0f]); // huge count
         assert!(decode_control_batch(&forged).is_err());
+    }
+
+    #[test]
+    fn unsigned_key_control_roundtrips_compact_and_forbids_hello() {
+        use saorsa_gossip_types::PeerId;
+
+        let ack_payload = key_cache::encode_control(key_cache::Control::Ack {
+            key_ids: vec![PeerId::new([0x42; 32])],
+        })
+        .expect("encode ack")
+        .to_vec();
+        let req_payload = key_cache::encode_control(key_cache::Control::Request {
+            key_ids: vec![PeerId::new([0x43; 32])],
+        })
+        .expect("encode request")
+        .to_vec();
+        let caps_payload = key_cache::encode_control(key_cache::Control::Capabilities {
+            flags: key_cache::LOCAL_WAVE2_CAPS,
+            acked_peer_flags: Some(key_cache::LOCAL_WAVE2_CAPS),
+        })
+        .expect("encode caps")
+        .to_vec();
+
+        let ack_wire = encode_control_batch(vec![HopControlOp::KeyControl {
+            payload: ack_payload.clone(),
+        }])
+        .expect("encode unsigned key-control ack");
+        assert!(
+            ack_wire.len() < 60,
+            "unsigned KeyControl Ack must be < 60 B (vs 5,409 B signed), got {} B",
+            ack_wire.len()
+        );
+
+        let multi = vec![
+            HopControlOp::KeyControl {
+                payload: ack_payload,
+            },
+            HopControlOp::KeyControl {
+                payload: req_payload,
+            },
+            HopControlOp::KeyControl {
+                payload: caps_payload,
+            },
+        ];
+        let wire = encode_control_batch(multi.clone()).expect("encode multi key-control");
+        let decoded = decode_control_batch(&wire).expect("decode multi key-control");
+        assert_eq!(decoded.ops, multi);
+
+        // Initial/reset Hello MUST NEVER travel unsigned inside SGCB.
+        let hello_payload =
+            key_cache::encode_control(key_cache::Control::Hello { key_ref_version: 1 })
+                .expect("encode hello")
+                .to_vec();
+        assert!(encode_control_batch(vec![HopControlOp::KeyControl {
+            payload: hello_payload.clone(),
+        }])
+        .is_err());
+
+        let raw_hello_batch = postcard::to_stdvec(&UnsignedControlBatch {
+            ops: vec![HopControlOp::KeyControl {
+                payload: hello_payload,
+            }],
+        })
+        .expect("raw postcard");
+        let mut forged_hello = CONTROL_BATCH_MARKER.to_vec();
+        forged_hello.extend_from_slice(&raw_hello_batch);
+        assert!(decode_control_batch(&forged_hello).is_err());
     }
 }

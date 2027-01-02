@@ -5057,16 +5057,22 @@ impl SignerDupBucket {
     }
 
     fn allow_with_bounds(&mut self, now: Instant, burst: f64, refill_per_sec: f64) -> bool {
+        if !self.has_token_with_bounds(now, burst, refill_per_sec) {
+            return false;
+        }
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * refill_per_sec).min(burst);
+        self.tokens = (self.tokens + elapsed * refill_per_sec).min(burst) - 1.0;
         self.last_refill = now;
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
         true
+    }
+
+    fn has_token_with_bounds(&self, now: Instant, burst: f64, refill_per_sec: f64) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        (self.tokens + elapsed * refill_per_sec).min(burst) >= 1.0
     }
 }
 
@@ -13859,6 +13865,18 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         self.handle_eager_admitted(from, topic, message, None).await
     }
 
+    fn has_sig_upgrade_budget(&self, from: PeerId, now: Instant) -> bool {
+        let Ok(mut guard) = self.sig_upgrade_buckets.lock() else {
+            return false;
+        };
+        let Some(buckets) = guard.as_mut() else {
+            return true;
+        };
+        buckets.peek(&from).is_none_or(|bucket| {
+            bucket.has_token_with_bounds(now, SIG_UPGRADE_BURST, SIG_UPGRADE_REFILL_PER_SEC)
+        })
+    }
+
     fn allow_sig_upgrade_from_peer(&self, from: PeerId, now: Instant) -> bool {
         let Ok(mut guard) = self.sig_upgrade_buckets.lock() else {
             return false;
@@ -14163,6 +14181,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             // dedupe/cache insert below, which keeps its own double-checked
             // re-check under the write lock.
             let probe_now = Instant::now();
+            let probe_now_secs = Self::current_unix_secs();
             let lock_started = Instant::now();
             let topics = self.topics.read_topic(&topic).await;
             self.record_stage(PubSubStage::DedupeLockAcquireRead, lock_started);
@@ -14179,6 +14198,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         && is_v3
                         && message.signature.len() == key_cache::SIGNATURE_BYTES
                         && message.public_key.len() == key_cache::KEY_BYTES
+                        && message.header.created_at_secs.is_some_and(|created_at| {
+                            single_sig::is_timestamp_fresh(created_at, probe_now_secs)
+                        })
                         && state.message_cache.lru.peek(&msg_id).is_some_and(|entry| {
                             entry.message.single_sig_only
                                 && !entry.message.dropped
@@ -14188,6 +14210,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                                     .as_deref()
                                     .is_some_and(|p| entry.message.payload.as_ref() == p)
                         })
+                        && self.has_sig_upgrade_budget(from, probe_now)
                         && self.has_non_single_sig_peer_for_message(
                             &topic, state, &msg_id, from, probe_now,
                         );

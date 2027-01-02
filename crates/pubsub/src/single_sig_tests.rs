@@ -1424,6 +1424,8 @@ async fn freshness_bounds_enforce_minus_300s_to_plus_60s_before_unknown_key_park
     assert!(single_sig::is_timestamp_fresh(now, now));
     assert!(single_sig::is_timestamp_fresh(now + 60, now));
     assert!(!single_sig::is_timestamp_fresh(now + 61, now));
+    assert!(!single_sig::is_timestamp_fresh(0, u64::MAX));
+    assert!(!single_sig::is_timestamp_fresh(u64::MAX, 0));
 
     let topic = TopicId::new([0x73; 32]);
     let wrong_topic = TopicId::new([0x74; 32]);
@@ -1436,15 +1438,21 @@ async fn freshness_bounds_enforce_minus_300s_to_plus_60s_before_unknown_key_park
 
     let cold_agent = test_signing_key();
     let cold_ref = agent_key_ref(&cold_agent);
-    let base_now = now_secs();
 
-    // Framing error, wrong topic, -301 s, and +61 s MUST reject as Invalid BEFORE parking UnknownKey!
+    // Exact 1 s edges are proven above on pure `is_timestamp_fresh`; use multi-second margins
+    // against live `SystemTime` here so ML-DSA signing across second ticks is never flaky.
     let bad_framing = single_sig::encode(&topic, b"not-an-envelope").expect("encode");
-    let bad_topic_env = seal_agent(&cold_agent, cold_ref.id, topic, base_now, b"wrong-topic");
+    let bad_topic_env = seal_agent(&cold_agent, cold_ref.id, topic, now_secs(), b"wrong-topic");
     let bad_topic = single_sig::encode(&wrong_topic, &bad_topic_env).expect("encode");
     let too_old = single_sig::encode(
         &topic,
-        &seal_agent(&cold_agent, cold_ref.id, topic, base_now - 301, b"too-old"),
+        &seal_agent(
+            &cold_agent,
+            cold_ref.id,
+            topic,
+            now_secs() - 315,
+            b"too-old",
+        ),
     )
     .expect("encode");
     let too_future = single_sig::encode(
@@ -1453,7 +1461,7 @@ async fn freshness_bounds_enforce_minus_300s_to_plus_60s_before_unknown_key_park
             &cold_agent,
             cold_ref.id,
             topic,
-            now_secs() + 61,
+            now_secs() + 75,
             b"too-future",
         ),
     )
@@ -1469,32 +1477,32 @@ async fn freshness_bounds_enforce_minus_300s_to_plus_60s_before_unknown_key_park
     );
     assert_eq!(b.ps.single_signature_stats().frames_invalid, 4);
 
-    // Exact window boundaries (-300 s and +60 s) pass pre-park freshness and park on UnknownKey
-    // (use -299 s for the past boundary if wall clock ticks by 1 s during test execution,
-    // and test exact -300 s when clock does not tick).
-    let t0 = now_secs();
-    let at_past_edge = seal_agent(&cold_agent, cold_ref.id, topic, t0 - 300, b"minus-300");
-    let t1 = now_secs();
-    if t1 == t0 {
-        b.receive_from(
-            &a,
-            single_sig::encode(&topic, &at_past_edge).expect("encode"),
-        )
-        .await
-        .expect("-300 s accepted into UnknownKey park");
-    } else {
-        let retry_edge = seal_agent(&cold_agent, cold_ref.id, topic, t1 - 300, b"minus-300");
-        b.receive_from(&a, single_sig::encode(&topic, &retry_edge).expect("encode"))
-            .await
-            .expect("-300 s accepted into UnknownKey park");
-    }
-    let at_future_edge = seal_agent(&cold_agent, cold_ref.id, topic, now_secs() + 60, b"plus-60");
+    let within_past = seal_agent(
+        &cold_agent,
+        cold_ref.id,
+        topic,
+        now_secs() - 285,
+        b"past-ok",
+    );
     b.receive_from(
         &a,
-        single_sig::encode(&topic, &at_future_edge).expect("encode"),
+        single_sig::encode(&topic, &within_past).expect("encode"),
     )
     .await
-    .expect("+60 s accepted into UnknownKey park");
+    .expect("past window accepted into UnknownKey park");
+    let within_future = seal_agent(
+        &cold_agent,
+        cold_ref.id,
+        topic,
+        now_secs() + 45,
+        b"future-ok",
+    );
+    b.receive_from(
+        &a,
+        single_sig::encode(&topic, &within_future).expect("encode"),
+    )
+    .await
+    .expect("future skew window accepted into UnknownKey park");
     assert_eq!(b.ps.single_signature_stats().frames_parked, 2);
 }
 

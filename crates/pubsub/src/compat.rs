@@ -1015,6 +1015,28 @@ impl<T: GossipTransport + 'static> PolicyTransport<T> {
         })
     }
 
+    pub(crate) fn diagnose_signed_control_reason(
+        &self,
+        topic: TopicId,
+        peer: PeerId,
+        cap: u64,
+    ) -> Option<crate::ingress_meters::SignedControlReason> {
+        use crate::ingress_meters::SignedControlReason;
+        if self.migration.registered(topic) {
+            return Some(SignedControlReason::LegacyRegisteredTopic);
+        }
+        let Some(session) = self.authenticated_session(peer) else {
+            return Some(SignedControlReason::NoSession);
+        };
+        let Some(cache) = &self.key_cache else {
+            return Some(SignedControlReason::NoSession);
+        };
+        match cache.lock() {
+            Ok(state) => state.diagnose_unsigned_cap_miss(session, cap),
+            Err(_) => Some(SignedControlReason::NoSession),
+        }
+    }
+
     pub(crate) fn supports_content_bound_msg_id(&self, peer: PeerId) -> bool {
         let Some(cache) = &self.key_cache else {
             return false;

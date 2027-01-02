@@ -76,8 +76,13 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, RwLock, Semaphore};
 mod egress;
 pub use egress::{BytePolicy, LeafEgressConfig, LeafEgressPurposeSnapshot, LeafEgressSnapshot};
 mod ingress_meters;
-use ingress_meters::{EagerSendCause, EagerSendCauseMeters, TopicIngressMeters};
-pub use ingress_meters::{EagerSendCauseSnapshot, SignerCountSnapshot, TopicIngressSnapshot};
+use ingress_meters::{
+    EagerSendCause, EagerSendCauseMeters, SignedControlReason, SignedControlSentMeters,
+    TopicIngressMeters,
+};
+pub use ingress_meters::{
+    EagerSendCauseSnapshot, SignedControlSentSnapshot, SignerCountSnapshot, TopicIngressSnapshot,
+};
 use tokio::time;
 use tracing::{debug, error, info, trace, warn};
 
@@ -1421,6 +1426,8 @@ pub struct PubSubStageStats {
     outbound_publish_origin: OutboundPublishOriginMeters,
     /// x0x #1964: outbound EAGER sends split by the code path that caused them.
     eager_send_causes: EagerSendCauseMeters,
+    /// P1.5: outbound signed 1-hop control sends split by fallback reason.
+    signed_control_sent: SignedControlSentMeters,
     /// x0x #1964: bounded per-topic inbound counters (unique accepts, payload
     /// replays, distinct and top gossip signers).
     topic_ingress: TopicIngressMeters,
@@ -1641,6 +1648,8 @@ pub struct PubSubStageStatsSnapshot {
     /// x0x #1964: outbound EAGER sends split by cause. For production paths
     /// the causes sum to `outbound_by_kind["eager"].msgs`.
     pub eager_send_causes: EagerSendCauseSnapshot,
+    /// Outbound signed 1-hop control frames split by unsigned-batch fallback reason.
+    pub signed_control_sent: SignedControlSentSnapshot,
     /// Time spent delivering accepted messages to local PlumTree subscribers.
     pub eager_fanout: StageTimingStatsSnapshot,
     /// Time spent re-publishing/forwarding messages to remote peers.
@@ -3159,6 +3168,10 @@ impl PubSubStageStats {
         }
     }
 
+    fn record_signed_control_sent(&self, reason: SignedControlReason, count: usize) {
+        self.signed_control_sent.record(reason, count);
+    }
+
     fn snapshot(&self) -> PubSubStageStatsSnapshot {
         PubSubStageStatsSnapshot {
             validator: self.validator_meters.snapshot(),
@@ -3208,6 +3221,7 @@ impl PubSubStageStats {
             ingress_by_topic: self.topic_ingress.snapshot(),
             ingress_topics_uncounted: self.topic_ingress.topics_uncounted(),
             eager_send_causes: self.eager_send_causes.snapshot(),
+            signed_control_sent: self.signed_control_sent.snapshot(),
             eager_fanout: self.eager_fanout.snapshot(),
             republish: self.republish.snapshot(),
             republish_per_peer_timeout: self.republish_per_peer_timeout.load(Ordering::Relaxed),
@@ -4867,6 +4881,20 @@ struct DueGraftTask {
     retry_count: u8,
 }
 
+struct DueDelayedIwantTask {
+    topic: TopicId,
+    peer: PeerId,
+    msg_ids: Vec<MessageIdType>,
+    closed_handshake_hold: bool,
+}
+
+struct PendingDelayedIwant {
+    peer: PeerId,
+    deadline: Instant,
+    wake_on_confirm: bool,
+    deferrals: u8,
+}
+
 struct Wave2BatchSendTask {
     peer: PeerId,
     primary_topic: TopicId,
@@ -4881,6 +4909,7 @@ struct Wave2BatchSendTask {
 #[derive(Default)]
 struct PreparedWave2Work {
     due_grafts: Vec<DueGraftTask>,
+    due_delayed_iwants: Vec<DueDelayedIwantTask>,
     batch_tasks: Vec<Wave2BatchSendTask>,
 }
 
@@ -4897,6 +4926,12 @@ enum Wave2SendCompletion {
         has_more_fallbacks: bool,
         retry_count: u8,
         outcome: Option<PeerSendOutcome>,
+    },
+    DelayedIwant {
+        topic: TopicId,
+        peer: PeerId,
+        msg_ids: Vec<MessageIdType>,
+        outcome: PeerSendOutcome,
     },
 }
 
@@ -5151,6 +5186,9 @@ struct TopicState {
     /// Wave 2 (#137): pending RTT-aware GRAFT timers keyed by unseen `msg_id`,
     /// bounded at `MAX_IHAVE_BATCH_SIZE`.
     pending_graft_timers: HashMap<MessageIdType, PendingGraftTimer>,
+    /// P1.5: cancelable delayed `IWANT` timers for non-`CAP_WIRE_PRUNE_GRAFT`
+    /// peers and mid-handshake holds, bounded at `MAX_IHAVE_BATCH_SIZE`.
+    pending_delayed_iwants: HashMap<MessageIdType, PendingDelayedIwant>,
     /// Lazily allocated bounded LRU recording recently sent per-message GRAFTs
     /// so late EAGER arrivals from non-grafted peers increment `eager_after_graft`.
     recent_graft_sent: Option<LruCache<MessageIdType, RecentGraftSent>>,
@@ -5508,6 +5546,7 @@ impl TopicState {
             zero_fanout_publishes: 0,
             last_zero_fanout_warn: None,
             pending_graft_timers: HashMap::new(),
+            pending_delayed_iwants: HashMap::new(),
             recent_graft_sent: None,
             peer_dont_want: None,
             sent_idontwant: None,
@@ -5803,6 +5842,192 @@ impl TopicState {
     /// Cancel a pending GRAFT timer when `EAGER` arrives before expiry.
     fn cancel_graft_timer(&mut self, msg_id: &MessageIdType) -> bool {
         self.pending_graft_timers.remove(msg_id).is_some()
+    }
+
+    fn schedule_delayed_iwant_at(
+        &mut self,
+        msg_id: MessageIdType,
+        peer: PeerId,
+        delay: Duration,
+        wake_on_confirm: bool,
+        now: Instant,
+    ) -> bool {
+        if self.has_message(&msg_id) {
+            return false;
+        }
+        if let Some(entry) = self.outstanding_iwants.get(&msg_id) {
+            if entry.peer == peer {
+                if entry.retry_pending
+                    || entry
+                        .retry_not_before
+                        .is_some_and(|not_before| now < not_before)
+                {
+                    return false;
+                }
+            } else if entry.retry_not_before.is_none() {
+                return false;
+            }
+        }
+        let deadline = now + delay;
+        if let Some(existing) = self.pending_delayed_iwants.get_mut(&msg_id) {
+            if deadline < existing.deadline {
+                existing.peer = peer;
+                existing.deadline = deadline;
+                existing.wake_on_confirm = wake_on_confirm;
+            }
+            return false;
+        }
+        if self.pending_delayed_iwants.len() >= MAX_IHAVE_BATCH_SIZE {
+            return false;
+        }
+        self.pending_delayed_iwants.insert(
+            msg_id,
+            PendingDelayedIwant {
+                peer,
+                deadline,
+                wake_on_confirm,
+                deferrals: 0,
+            },
+        );
+        true
+    }
+
+    fn cancel_delayed_iwant(&mut self, msg_id: &MessageIdType) -> bool {
+        self.pending_delayed_iwants.remove(msg_id).is_some()
+    }
+
+    fn take_due_delayed_iwants_at(
+        &mut self,
+        now: Instant,
+        max_tasks: usize,
+        unsigned_peers: &HashSet<PeerId>,
+    ) -> Vec<(PeerId, Vec<MessageIdType>, bool)> {
+        if self.pending_delayed_iwants.is_empty() {
+            return Vec::new();
+        }
+        let due_candidates: Vec<(MessageIdType, PeerId, bool, bool)> = self
+            .pending_delayed_iwants
+            .iter()
+            .filter_map(|(&id, entry)| {
+                let early_confirmed = entry.wake_on_confirm && unsigned_peers.contains(&entry.peer);
+                (entry.deadline <= now || early_confirmed).then_some((
+                    id,
+                    entry.peer,
+                    entry.wake_on_confirm,
+                    early_confirmed,
+                ))
+            })
+            .collect();
+        if due_candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut by_peer: HashMap<PeerId, (Vec<MessageIdType>, bool)> = HashMap::new();
+        for (msg_id, peer, wake_on_confirm, early_confirmed) in due_candidates {
+            if self.has_message(&msg_id) {
+                self.pending_delayed_iwants.remove(&msg_id);
+                continue;
+            }
+            if by_peer.len() >= max_tasks && !by_peer.contains_key(&peer) {
+                continue;
+            }
+            if !early_confirmed
+                && (self.pending_graft_timers.contains_key(&msg_id)
+                    || self
+                        .outstanding_iwants
+                        .get(&msg_id)
+                        .is_some_and(|o| o.retry_not_before.is_none()))
+            {
+                if let Some(entry) = self.pending_delayed_iwants.get_mut(&msg_id) {
+                    if entry.deferrals < 2 {
+                        entry.deferrals = entry.deferrals.saturating_add(1);
+                        entry.deadline = now + GRAFT_FALLBACK_DELAY_MIN;
+                        entry.wake_on_confirm = false;
+                        continue;
+                    }
+                }
+            }
+
+            let mut prior_failures = 0_u8;
+            let mut has_existing = false;
+            if let Some(existing) = self.outstanding_iwants.get(&msg_id) {
+                has_existing = true;
+                if existing.peer == peer {
+                    if existing.retry_pending
+                        || existing
+                            .retry_not_before
+                            .is_some_and(|not_before| now < not_before)
+                    {
+                        self.pending_delayed_iwants.remove(&msg_id);
+                        continue;
+                    }
+                    prior_failures = existing.failures;
+                } else if existing.retry_not_before.is_none() {
+                    self.pending_delayed_iwants.remove(&msg_id);
+                    continue;
+                }
+            }
+            if self.outstanding_iwants.len() >= MAX_IHAVE_BATCH_SIZE && !has_existing {
+                continue;
+            }
+            self.pending_delayed_iwants.remove(&msg_id);
+            self.outstanding_iwants.insert(
+                msg_id,
+                OutstandingIwant {
+                    peer,
+                    requested_at: now,
+                    retry_pending: false,
+                    failures: prior_failures,
+                    retry_not_before: None,
+                },
+            );
+            self.peer_scores
+                .entry(peer)
+                .or_insert_with(PeerScore::new)
+                .record_iwant_request();
+            let slot = by_peer.entry(peer).or_insert_with(|| (Vec::new(), false));
+            slot.0.push(msg_id);
+            if wake_on_confirm && !early_confirmed {
+                slot.1 = true;
+            }
+        }
+        by_peer
+            .into_iter()
+            .map(|(peer, (ids, closed))| (peer, ids, closed))
+            .collect()
+    }
+
+    fn rollback_unspawned_delayed_iwant(
+        &mut self,
+        peer: PeerId,
+        msg_ids: &[MessageIdType],
+        now: Instant,
+    ) -> usize {
+        let mut rearmed = 0usize;
+        for &msg_id in msg_ids {
+            if self
+                .outstanding_iwants
+                .get(&msg_id)
+                .is_some_and(|o| o.peer == peer && !o.retry_pending && o.retry_not_before.is_none())
+            {
+                self.outstanding_iwants.remove(&msg_id);
+            }
+            if !self.has_message(&msg_id)
+                && !self.pending_delayed_iwants.contains_key(&msg_id)
+                && self.pending_delayed_iwants.len() < MAX_IHAVE_BATCH_SIZE
+            {
+                self.pending_delayed_iwants.insert(
+                    msg_id,
+                    PendingDelayedIwant {
+                        peer,
+                        deadline: now,
+                        wake_on_confirm: false,
+                        deferrals: 0,
+                    },
+                );
+                rearmed += 1;
+            }
+        }
+        rearmed
     }
 
     fn record_graft_sent(&mut self, msg_id: MessageIdType, peer: PeerId, now: Instant) {
@@ -8497,6 +8722,39 @@ impl ShardedTopicMap {
         Some(guards)
     }
 
+    fn rollback_delayed_iwant_task(
+        self: &Arc<Self>,
+        delayed_iwants_pending: &Arc<AtomicUsize>,
+        topic: TopicId,
+        peer: PeerId,
+        msg_ids: Vec<MessageIdType>,
+        now: Instant,
+    ) {
+        let shard_idx = self.shard_index(&topic);
+        if let Ok(mut guard) = self.shards[shard_idx].try_write() {
+            if let Some(state) = guard.get_mut(&topic) {
+                let rearmed = state.rollback_unspawned_delayed_iwant(peer, &msg_ids, now);
+                if rearmed > 0 {
+                    delayed_iwants_pending.fetch_add(rearmed, Ordering::AcqRel);
+                }
+            }
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let topics = Arc::clone(self);
+            let pending = Arc::clone(delayed_iwants_pending);
+            runtime.spawn(async move {
+                let mut guard = topics.write_topic(&topic).await;
+                if let Some(state) = guard.get_mut(&topic) {
+                    let rearmed = state.rollback_unspawned_delayed_iwant(peer, &msg_ids, now);
+                    if rearmed > 0 {
+                        pending.fetch_add(rearmed, Ordering::AcqRel);
+                    }
+                }
+            });
+        }
+    }
+
     /// Acquire a **read** lock on every shard (background tasks).
     async fn read_all(
         &self,
@@ -8758,6 +9016,9 @@ pub struct PlumtreePubSub<T: GossipTransport + 'static> {
     /// Wave 2 (#137): lock-free count of active pending GRAFT timers across all
     /// topics so the 20 ms fast tick skips `topics.write_all()` when idle.
     wave2_graft_timers_pending: Arc<AtomicUsize>,
+    /// P1.5: lock-free count of active pending delayed `IWANT` timers across all
+    /// topics so idle fleets take zero extra `topics.write_all()` locks.
+    delayed_iwants_pending: Arc<AtomicUsize>,
     /// Wave 2 (#137): lock-free flag set when a `Critical` topic queues
     /// `pending_ihave` so idle/all-legacy fleets take zero extra `write_all()` locks.
     wave2_critical_ihave_pending: Arc<AtomicBool>,
@@ -8978,6 +9239,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             self.wave2_stats
                 .graft_timer_cancelled_by_eager
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if state.cancel_delayed_iwant(msg_id) {
+            Self::decrement_graft_timers_pending(&self.delayed_iwants_pending, 1);
         }
         if state.take_premature_graft_on_eager(msg_id, from, now) {
             let total = self
@@ -9277,6 +9541,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             &self.wave2_graft_timers_pending,
             dropped_graft_timers,
         );
+        let mut dropped_delayed_iwants: usize = 0;
+        state.pending_delayed_iwants.retain(|_, entry| {
+            if admitted(&entry.peer) {
+                true
+            } else {
+                evicted_peers.insert(entry.peer);
+                dropped_delayed_iwants = dropped_delayed_iwants.saturating_add(1);
+                false
+            }
+        });
+        Self::decrement_graft_timers_pending(&self.delayed_iwants_pending, dropped_delayed_iwants);
 
         let previously_eager = state.eager_peers.clone();
         let (pruned, grafted) = state.maintain_degree_at(now);
@@ -9362,6 +9637,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .is_ok_and(|cache| cache.supports_cap(session, cap))
     }
 
+    fn local_wave2_enabled(&self) -> bool {
+        self.key_cache
+            .lock()
+            .is_ok_and(|cache| cache.local_caps() != 0)
+    }
+
+    fn record_signed_control_reason(&self, topic: TopicId, peer: PeerId, cap: u64) {
+        if let Some(reason) = self
+            .transport
+            .diagnose_signed_control_reason(topic, peer, cap)
+        {
+            self.stage_stats.record_signed_control_sent(reason, 1);
+        }
+    }
+
     fn peer_can_accept_cap_session(
         &self,
         session: Option<saorsa_gossip_transport::AuthenticatedSession>,
@@ -9403,6 +9693,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let signing_key = Arc::clone(&self.signing_key);
         let egress_limiter = Arc::clone(&self.egress_limiter);
         let stage_stats = Arc::clone(&self.stage_stats);
+        let wave2_stats = Arc::clone(&self.wave2_stats);
         let control_notify = Arc::clone(&self.key_cache_control_notify);
         let mut shutdown = self.shutdown_tx.subscribe();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -9423,6 +9714,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         &signing_key,
                         &egress_limiter,
                         &stage_stats,
+                        &wave2_stats,
                         Instant::now,
                     )
                     .await
@@ -9446,6 +9738,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         signing_key: &Arc<saorsa_gossip_identity::MlDsaKeyPair>,
         egress_limiter: &Arc<egress::LeafEgressLimiter>,
         stage_stats: &Arc<PubSubStageStats>,
+        wave2_stats: &Arc<Wave2Stats>,
         clock: impl Fn() -> Instant,
     ) -> bool {
         let sessions = match cache.lock() {
@@ -9460,20 +9753,53 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 continue;
             }
             loop {
-                let control = match cache.lock() {
-                    Ok(mut guard) => guard.next_control(session, clock()),
+                let next = match cache.lock() {
+                    Ok(mut guard) => guard.next_control(session, clock()).map(|ctrl| {
+                        let unsigned = guard.can_send_unsigned_key_control(session, &ctrl);
+                        let fallback_reason = if unsigned
+                            || matches!(
+                                ctrl,
+                                key_cache::Control::Hello { .. }
+                                    | key_cache::Control::Capabilities { .. }
+                            ) {
+                            None
+                        } else {
+                            guard.diagnose_unsigned_cap_miss(
+                                session,
+                                key_cache::UNSIGNED_KEY_CONTROL_CAPS,
+                            )
+                        };
+                        (ctrl, unsigned, fallback_reason)
+                    }),
                     Err(_) => None,
                 };
-                let Some(control) = control else { break };
-                let result = Self::send_key_cache_control(
-                    transport,
-                    signing_key,
-                    egress_limiter,
-                    stage_stats,
-                    session,
-                    control.clone(),
-                )
-                .await;
+                let Some((control, use_unsigned, fallback_reason)) = next else {
+                    break;
+                };
+                let result = if use_unsigned {
+                    Self::send_unsigned_key_cache_control(
+                        transport,
+                        egress_limiter,
+                        stage_stats,
+                        wave2_stats,
+                        session,
+                        control.clone(),
+                    )
+                    .await
+                } else {
+                    if let Some(reason) = fallback_reason {
+                        stage_stats.record_signed_control_sent(reason, 1);
+                    }
+                    Self::send_key_cache_control(
+                        transport,
+                        signing_key,
+                        egress_limiter,
+                        stage_stats,
+                        session,
+                        control.clone(),
+                    )
+                    .await
+                };
                 if let Ok(mut guard) = cache.lock() {
                     guard.control_result(session, &control, result.is_ok());
                 }
@@ -9484,6 +9810,58 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             }
         }
         true
+    }
+
+    async fn send_unsigned_key_cache_control(
+        transport: &Arc<PolicyTransport<T>>,
+        egress_limiter: &Arc<egress::LeafEgressLimiter>,
+        stage_stats: &Arc<PubSubStageStats>,
+        wave2_stats: &Arc<Wave2Stats>,
+        session: saorsa_gossip_transport::AuthenticatedSession,
+        control: key_cache::Control,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            transport.authenticated_session(session.peer) == Some(session),
+            "stale key-cache control session"
+        );
+        let payload = key_cache::encode_control(control)?;
+        let bytes =
+            control_batch::encode_control_batch(vec![control_batch::HopControlOp::KeyControl {
+                payload: payload.to_vec(),
+            }])?;
+        let topic = key_cache::control_topic();
+        let op = "KEY_CACHE_CONTROL";
+        let frame_bytes = bytes.len();
+        let key = Self::recovery_intent_key(topic, session.peer, op, &bytes);
+        let reservation = egress_limiter.reserve_protected(key, frame_bytes, false);
+        anyhow::ensure!(
+            egress_limiter.validate_reservation(Some(key), reservation),
+            "invalid key-cache control egress reservation"
+        );
+        egress_limiter.record_purpose_demand(topic.to_bytes(), op, frame_bytes, true);
+        stage_stats.record_outbound(topic, op, frame_bytes, 1);
+        wave2_stats
+            .unsigned_control_batches_sent
+            .fetch_add(1, Ordering::Relaxed);
+        wave2_stats
+            .unsigned_control_ops_sent
+            .fetch_add(1, Ordering::Relaxed);
+        wave2_stats
+            .unsigned_control_bytes_sent
+            .fetch_add(frame_bytes as u64, Ordering::Relaxed);
+        let result = transport
+            .inner
+            .send_to_peer_guarded(
+                session.peer,
+                GossipStreamType::PubSub,
+                Arc::new(move |actual| {
+                    anyhow::ensure!(actual == session, "stale key-cache control session");
+                    Ok(bytes.clone())
+                }),
+            )
+            .await;
+        egress_limiter.record_send_outcome(topic.to_bytes(), op, frame_bytes, result.is_ok());
+        result
     }
 
     async fn send_key_cache_control(
@@ -9567,6 +9945,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             .payload
             .as_ref()
             .ok_or_else(|| anyhow!("missing key-cache control payload"))?;
+        self.apply_admitted_key_cache_control(from, session, payload, false)
+            .await
+    }
+
+    async fn apply_admitted_key_cache_control(
+        &self,
+        from: PeerId,
+        session: saorsa_gossip_transport::AuthenticatedSession,
+        payload: &[u8],
+        forbid_hello: bool,
+    ) -> Result<()> {
         let control = key_cache::decode_control(payload).inspect_err(|error| {
             if let Ok(mut cache) = self.key_cache.lock() {
                 cache.malformed_control();
@@ -9575,14 +9964,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 }
             }
         })?;
+        if forbid_hello && matches!(control, key_cache::Control::Hello { .. }) {
+            if let Ok(mut cache) = self.key_cache.lock() {
+                cache.malformed_control();
+            }
+            anyhow::bail!("key-cache Hello must remain ML-DSA-65 signed");
+        }
         let mut replay_adverts = false;
-        let (replay, wake_control_flusher) = {
+        let (replay, wake_control_flusher, newly_confirmed) = {
             let mut cache = self
                 .key_cache
                 .lock()
                 .map_err(|_| anyhow!("key cache poisoned"))?;
             cache.observe_session(session, Instant::now());
-            match control {
+            let was_confirmed = cache.is_session_wave2_confirmed(session);
+            let (frames, wake) = match control {
                 key_cache::Control::Hello { .. } => {
                     cache.received_hello(session);
                     (Vec::new(), true)
@@ -9607,20 +10003,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 key_cache::Control::Response { entries } => {
                     let mut frames = Vec::new();
                     for (key_id, key) in entries {
-                        // Only a key this session actually requested may
-                        // enter the resolved LRU; unsolicited entries are
-                        // counted and dropped so they cannot evict keys we
-                        // are using.
                         if cache.note_response_key(session, key_id, key) {
                             frames.extend(cache.take_pending(session, key_id));
                         }
                     }
                     (frames, false)
                 }
-            }
+            };
+            let confirmed_now = !was_confirmed && cache.is_session_wave2_confirmed(session);
+            (frames, wake, confirmed_now)
         };
         if wake_control_flusher {
             self.key_cache_control_notify.notify_one();
+        }
+        if newly_confirmed && self.delayed_iwants_pending.load(Ordering::Acquire) > 0 {
+            self.critical_flush_notify.notify_one();
         }
         if replay_adverts {
             self.replay_local_adverts(from).await;
@@ -9840,6 +10237,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 self.stage_stats.record_decode_failed();
             })?;
             self.record_stage(PubSubStage::Decode, decode_started);
+            let newly_confirmed = self
+                .key_cache
+                .lock()
+                .is_ok_and(|mut cache| cache.confirm_from_authenticated_control_batch(session));
+            if newly_confirmed && self.delayed_iwants_pending.load(Ordering::Acquire) > 0 {
+                self.critical_flush_notify.notify_one();
+            }
             self.wave2_stats
                 .unsigned_control_batches_received
                 .fetch_add(1, Ordering::Relaxed);
@@ -10415,6 +10819,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             key_cache_control_notify,
             confirmed_wave2_sessions,
             wave2_graft_timers_pending: Arc::new(AtomicUsize::new(0)),
+            delayed_iwants_pending: Arc::new(AtomicUsize::new(0)),
             wave2_critical_ihave_pending: Arc::new(AtomicBool::new(false)),
             idontwant_spawn_permits: Arc::new(tokio::sync::Semaphore::new(
                 IDONTWANT_MAX_CONCURRENT_SENDS,
@@ -14167,16 +14572,51 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if !self.inbound_topic_accepted(&topic) {
             return Ok(());
         }
-        let use_graft_timers = !self.transport.migration.registered(topic)
-            && self.peer_supports_cap(from, key_cache::CAP_WIRE_PRUNE_GRAFT);
-        let primary_graft_delay = if use_graft_timers {
-            let srtt = self.refresh_peer_srtt_at(from, now);
-            crate::timing::compute_graft_primary_delay(
-                srtt,
-                Duration::from_millis(WAVE2_FAST_TICK_MS),
-            )
+        let registered = self.transport.migration.registered(topic);
+        let priority = self.admission.registry().priority_for(&topic);
+        let is_critical = priority == TopicPriority::Critical;
+        let use_graft_timers =
+            !registered && self.peer_supports_cap(from, key_cache::CAP_WIRE_PRUNE_GRAFT);
+        let session_opt = if !registered && !use_graft_timers {
+            self.transport.authenticated_session(from)
         } else {
-            GRAFT_PRIMARY_DELAY_MIN
+            None
+        };
+        let srtt = if use_graft_timers
+            || session_opt.is_some()
+            || self.confirmed_wave2_session_count() > 0
+        {
+            self.refresh_peer_srtt_at(from, now)
+        } else {
+            None
+        };
+        let primary_graft_delay = crate::timing::compute_graft_primary_delay(
+            srtt,
+            Duration::from_millis(WAVE2_FAST_TICK_MS),
+        );
+        let delayed_iwant_spec: Option<(Duration, bool)> = if registered || use_graft_timers {
+            None
+        } else {
+            let handshake_hold = if !is_critical {
+                session_opt.and_then(|session| {
+                    let hold_dur = crate::timing::compute_handshake_hold_delay(srtt);
+                    self.key_cache
+                        .lock()
+                        .ok()
+                        .and_then(|mut kc| kc.handshake_hold_remaining(session, hold_dur, now))
+                })
+            } else {
+                None
+            };
+            if let Some(hold) = handshake_hold {
+                Some((hold, true))
+            } else if self.confirmed_wave2_session_count() > 0
+                || (self.local_wave2_enabled() && session_opt.is_some() && !is_critical)
+            {
+                Some((primary_graft_delay, false))
+            } else {
+                None
+            }
         };
 
         let lock_started = Instant::now();
@@ -14190,6 +14630,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         state.prune_deferred_iwants(now);
         let mut requested = Vec::new();
         let mut armed_graft_timers: u64 = 0;
+        let mut armed_delayed_iwants: usize = 0;
 
         for msg_id in msg_ids {
             state.exclude_peer_from_ihave(msg_id, from, now);
@@ -14201,6 +14642,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             if use_graft_timers {
                 if state.schedule_graft_timer_at(msg_id, from, primary_graft_delay, now) {
                     armed_graft_timers = armed_graft_timers.saturating_add(1);
+                }
+                continue;
+            }
+
+            if let Some((delay, wake_on_confirm)) = delayed_iwant_spec {
+                if state.schedule_delayed_iwant_at(msg_id, from, delay, wake_on_confirm, now) {
+                    armed_delayed_iwants = armed_delayed_iwants.saturating_add(1);
                 }
                 continue;
             }
@@ -14279,6 +14727,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .graft_timer_armed
                 .fetch_add(armed_graft_timers, Ordering::Relaxed);
         }
+        if armed_delayed_iwants > 0 {
+            self.delayed_iwants_pending
+                .fetch_add(armed_delayed_iwants, Ordering::AcqRel);
+        }
 
         if !requested.is_empty() {
             let republish_started = Instant::now();
@@ -14311,6 +14763,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 )
                 .await
             } else {
+                self.record_signed_control_reason(topic, from, key_cache::CAP_UNSIGNED_CONTROL_V1);
                 // Create signed IWANT message for legacy peers / registered topics
                 let iwant_payload = match postcard::to_stdvec(&requested) {
                     Ok(payload) => Bytes::from(payload),
@@ -14767,6 +15220,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             self.record_peer_filter_inbound_drop();
             return Ok(());
         }
+        const ANTI_ENTROPY_RESPONSE_MAX_IDS: usize = 64;
         match ae_payload {
             AntiEntropyPayload::Digest { msg_ids } => {
                 debug!(
@@ -14777,6 +15231,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 );
 
                 let their_ids: HashSet<MessageIdType> = msg_ids.into_iter().collect();
+                let registered = self.transport.migration.registered(topic);
+                let peer_supports_v3 = registered || self.peer_can_receive_v3_header(from);
+                let peer_single_sig = self.single_sig_servable(&topic, from);
 
                 let lock_started = Instant::now();
                 let mut topics = self.topics.write_topic(&topic).await;
@@ -14786,90 +15243,118 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     .entry(topic)
                     .or_insert_with(|| self.new_topic_state());
                 state.touch();
+                state.message_cache.prune_expired();
 
-                let our_ids: HashSet<MessageIdType> =
-                    state.cached_message_ids().into_iter().collect();
-
-                // IDs we have that they don't - send cached messages as EAGER.
-                // Storm-control: validator-dropped messages never leave this
-                // node, even during partition recovery — reconciliation must
-                // not resurrect what the validator suppressed.
-                let mut messages_to_send = Vec::new();
-                let serve_limit = if self.transport.migration.registered(topic) {
-                    32
-                } else {
-                    usize::MAX
-                };
-                for id in our_ids.difference(&their_ids).take(serve_limit) {
-                    if let Some(cached) = state.get_message(id) {
-                        if cached.dropped {
-                            debug!(msg_id = ?id, "anti-entropy: refusing to serve validator-dropped message");
-                            continue;
-                        }
-                        messages_to_send.push(cached);
-                    }
-                }
-
-                // IDs they have that we don't - we need these
-                let ids_we_need: Vec<MessageIdType> =
-                    their_ids.difference(&our_ids).copied().collect();
-                self.record_stage(PubSubStage::DedupeCheck, dedupe_started);
-
-                drop(topics);
-
-                let republish_started = Instant::now();
-                // Send cached messages the peer is missing as EAGER
-                for cached in &messages_to_send {
-                    self.transport.migration.admit_cache_serve(
-                        topic,
-                        cached.payload.len()
-                            + MESSAGE_CRYPTO_OVERHEAD_BYTES
-                            + MESSAGE_HEADER_OVERHEAD_BYTES,
-                    )?;
-                    if !forwardable_payload(
-                        "anti_entropy_serve",
-                        &cached.header.msg_id,
-                        &cached.payload,
-                    ) {
+                let mut missing_ids = Vec::new();
+                for (&id, entry) in state.message_cache.lru.iter() {
+                    if their_ids.contains(&id) {
                         continue;
                     }
-                    if cached.header.version == 3 && !self.peer_can_receive_v3_header(from) {
+                    let cached = &entry.message;
+                    if cached.dropped {
+                        debug!(
+                            msg_id = ?id,
+                            "anti-entropy: refusing to advertise validator-dropped message"
+                        );
+                        continue;
+                    }
+                    if cached.header.version == 3 && !peer_supports_v3 {
                         self.wave2_stats
                             .v3_egress_skipped_legacy
                             .fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    if cached.single_sig_only && !self.single_sig_servable(&topic, from) {
+                    if cached.single_sig_only && !peer_single_sig {
                         self.transport.single_sig.record_unservable();
                         continue;
                     }
-                    debug!(
-                        target: "sg.payload.trace",
-                        stage = "anti_entropy_serve",
-                        msg_id = %msg_id_hex8(&cached.header.msg_id),
-                        len = cached.payload.len(),
-                        zero_tail = payload_zero_tail(&cached.payload),
-                    );
-                    let eager_msg = self.build_cached_eager_message(cached);
-                    if let Ok(bytes) = postcard::to_stdvec(&eager_msg) {
-                        // The byte count is booked on the final per-peer
-                        // encoded frame in the bounded send path.
-                        self.stage_stats
-                            .record_publish_origin(cached.local_origin, 0, 1);
-                        let _ = self
-                            .send_to_peer_bounded_outcome_caused(
+                    missing_ids.push(id);
+                    if missing_ids.len() >= ANTI_ENTROPY_RESPONSE_MAX_IDS {
+                        break;
+                    }
+                }
+
+                let ids_we_need: Vec<MessageIdType> = their_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !state.has_message(id))
+                    .collect();
+                self.record_stage(PubSubStage::DedupeCheck, dedupe_started);
+
+                drop(topics);
+
+                let republish_started = Instant::now();
+                let use_unsigned =
+                    !registered && self.peer_supports_cap(from, key_cache::CAP_UNSIGNED_CONTROL_V1);
+
+                if !missing_ids.is_empty() {
+                    if use_unsigned {
+                        if let Ok(wire) = control_batch::encode_control_batch(vec![
+                            control_batch::HopControlOp::AntiEntropyResponse {
                                 topic,
-                                from,
-                                GossipStreamType::PubSub,
-                                bytes.into(),
-                                "EAGER",
-                                // Usually relay traffic, but an AE serve of a
-                                // message this node authored is still our own
-                                // speech and must not be shed for bytes.
-                                cached.local_origin,
-                                Some(EagerSendCause::AntiEntropyPush),
-                            )
-                            .await;
+                                missing_ids: missing_ids.clone(),
+                            },
+                        ]) {
+                            self.wave2_stats
+                                .unsigned_control_batches_sent
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.wave2_stats
+                                .unsigned_control_ops_sent
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.wave2_stats
+                                .unsigned_control_bytes_sent
+                                .fetch_add(wire.len() as u64, Ordering::Relaxed);
+                            let _ = self
+                                .send_to_peer_bounded(
+                                    topic,
+                                    from,
+                                    GossipStreamType::PubSub,
+                                    wire,
+                                    "ANTI_ENTROPY",
+                                )
+                                .await;
+                        }
+                    } else {
+                        self.record_signed_control_reason(
+                            topic,
+                            from,
+                            key_cache::CAP_UNSIGNED_CONTROL_V1,
+                        );
+                        let response_payload: Bytes =
+                            postcard::to_stdvec(&AntiEntropyPayload::Response {
+                                missing_ids: missing_ids.clone(),
+                            })
+                            .map_err(|e| anyhow!("Serialization failed: {}", e))?
+                            .into();
+                        let mut response_header = MessageHeader {
+                            version: 1,
+                            payload_hash: None,
+                            created_at_secs: None,
+                            topic,
+                            msg_id: [0u8; 32],
+                            kind: MessageKind::AntiEntropy,
+                            hop: 0,
+                            ttl: 1,
+                        };
+                        response_header.seal_payload_hash(Some(response_payload.as_ref()));
+                        let response_signature = self.sign_message(&response_header);
+                        let response_msg = GossipMessage {
+                            header: response_header,
+                            payload: Some(response_payload),
+                            signature: response_signature,
+                            public_key: self.signing_key.public_key().to_vec(),
+                        };
+                        if let Ok(bytes) = postcard::to_stdvec(&response_msg) {
+                            let _ = self
+                                .send_to_peer_bounded(
+                                    topic,
+                                    from,
+                                    GossipStreamType::PubSub,
+                                    bytes.into(),
+                                    "ANTI_ENTROPY",
+                                )
+                                .await;
+                        }
                     }
                 }
 
@@ -14880,9 +15365,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         count = ids_we_need.len(),
                         "Anti-entropy: requesting missing messages via IWANT"
                     );
-                    if !self.transport.migration.registered(topic)
-                        && self.peer_supports_cap(from, key_cache::CAP_UNSIGNED_CONTROL_V1)
-                    {
+                    if use_unsigned {
                         for chunk in ids_we_need.chunks(control_batch::MAX_IDS_PER_CONTROL_OP) {
                             if let Ok(wire) = control_batch::encode_control_batch(vec![
                                 control_batch::HopControlOp::IWant {
@@ -14911,6 +15394,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             }
                         }
                     } else {
+                        self.record_signed_control_reason(
+                            topic,
+                            from,
+                            key_cache::CAP_UNSIGNED_CONTROL_V1,
+                        );
                         let iwant_payload: Bytes = postcard::to_stdvec(&ids_we_need)
                             .map_err(|e| anyhow!("Serialization failed: {}", e))?
                             .into();
@@ -14951,7 +15439,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
                 debug!(
                     peer_id = %from,
-                    sent = messages_to_send.len(),
+                    advertised_missing = missing_ids.len(),
                     requested = ids_we_need.len(),
                     "Anti-entropy digest processed"
                 );
@@ -15021,6 +15509,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             }
                         }
                     } else {
+                        self.record_signed_control_reason(
+                            topic,
+                            from,
+                            key_cache::CAP_UNSIGNED_CONTROL_V1,
+                        );
                         let iwant_payload: Bytes = postcard::to_stdvec(&ids_to_request)
                             .map_err(|e| anyhow!("Serialization failed: {}", e))?
                             .into();
@@ -15084,6 +15577,29 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             );
         }
         for op in batch.ops {
+            if let control_batch::HopControlOp::KeyControl { payload } = op {
+                if !self.peer_can_accept_cap_session(
+                    Some(session),
+                    key_cache::CAP_UNSIGNED_KEY_CONTROL_V1,
+                ) {
+                    debug!(
+                        peer_id = %LogPeerId::from(from),
+                        "skipping unsigned KeyControl op without CAP_UNSIGNED_KEY_CONTROL_V1"
+                    );
+                    continue;
+                }
+                self.stage_stats.record_message_kind(MessageKind::Ping);
+                if let Err(error) = self
+                    .apply_admitted_key_cache_control(from, session, &payload, true)
+                    .await
+                {
+                    debug!(
+                        peer_id = %LogPeerId::from(from),
+                        "unsigned KeyControl op failed; continuing remaining ops: {error}"
+                    );
+                }
+                continue;
+            }
             let topic = op.topic();
             if !self.is_topic_peer_admitted(&topic, &from) {
                 self.record_peer_filter_inbound_drop();
@@ -15158,6 +15674,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     )
                     .await
                 }
+                control_batch::HopControlOp::KeyControl { .. } => Ok(()),
             };
             if let Err(error) = op_result {
                 debug!(
@@ -15349,6 +15866,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             bytes
         } else {
+            self.record_signed_control_reason(topic, peer, key_cache::CAP_UNSIGNED_CONTROL_V1);
             let mut header = MessageHeader::new(topic, MessageKind::Prune, 1);
             header.seal_payload_hash(None);
             let signature = self.sign_message(&header);
@@ -15438,6 +15956,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 bytes
             } else {
+                self.record_signed_control_reason(topic, peer, key_cache::CAP_UNSIGNED_CONTROL_V1);
                 match &signed_wire {
                     Some(cached) => cached.clone(),
                     None => {
@@ -15570,6 +16089,13 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             bytes
         } else {
+            if let Some(reason) = transport.diagnose_signed_control_reason(
+                topic,
+                peer,
+                key_cache::CAP_UNSIGNED_CONTROL_V1,
+            ) {
+                stage_stats.record_signed_control_sent(reason, 1);
+            }
             let Ok(payload) = postcard::to_stdvec(&msg_id) else {
                 return None;
             };
@@ -15639,6 +16165,136 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn send_delayed_iwant_static(
+        transport: &Arc<PolicyTransport<T>>,
+        key_cache: &Arc<Mutex<key_cache::KeyCache>>,
+        signing_key: &Arc<saorsa_gossip_identity::MlDsaKeyPair>,
+        stage_stats: &Arc<PubSubStageStats>,
+        wave2_stats: &Arc<Wave2Stats>,
+        egress_limiter: &Arc<egress::LeafEgressLimiter>,
+        send_path: &SendPathContext,
+        topic: TopicId,
+        peer: PeerId,
+        msg_ids: &[MessageIdType],
+    ) -> PeerSendOutcome {
+        if msg_ids.is_empty() {
+            return PeerSendOutcome::NotConnected;
+        }
+        if !topic_peer_admitted(&send_path.topic_peer_filter, &topic, &peer) {
+            wave2_stats
+                .peer_filter_outbound_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return PeerSendOutcome::Filtered;
+        }
+        let supports_unsigned = !transport.migration.registered(topic)
+            && transport
+                .authenticated_session(peer)
+                .is_some_and(|session| {
+                    key_cache.lock().is_ok_and(|cache| {
+                        cache.supports_cap(session, key_cache::CAP_UNSIGNED_CONTROL_V1)
+                    })
+                });
+        let raw_wire: Bytes = if supports_unsigned {
+            let mut capped = msg_ids.to_vec();
+            capped.truncate(control_batch::MAX_IDS_PER_CONTROL_OP);
+            let Ok(bytes) =
+                control_batch::encode_control_batch(vec![control_batch::HopControlOp::IWant {
+                    topic,
+                    msg_ids: capped,
+                }])
+            else {
+                return PeerSendOutcome::NotConnected;
+            };
+            bytes
+        } else {
+            if let Some(reason) = transport.diagnose_signed_control_reason(
+                topic,
+                peer,
+                key_cache::CAP_UNSIGNED_CONTROL_V1,
+            ) {
+                stage_stats.record_signed_control_sent(reason, 1);
+            }
+            let Ok(payload) = postcard::to_stdvec(msg_ids) else {
+                return PeerSendOutcome::NotConnected;
+            };
+            let payload = Bytes::from(payload);
+            let mut header = MessageHeader {
+                version: 1,
+                payload_hash: None,
+                created_at_secs: None,
+                topic,
+                msg_id: msg_ids[0],
+                kind: MessageKind::IWant,
+                hop: 0,
+                ttl: 10,
+            };
+            header.seal_payload_hash(Some(payload.as_ref()));
+            let Ok(header_bytes) = postcard::to_stdvec(&header) else {
+                return PeerSendOutcome::NotConnected;
+            };
+            let Ok(signature) = signing_key.sign(&header_bytes) else {
+                return PeerSendOutcome::NotConnected;
+            };
+            let msg = GossipMessage {
+                header,
+                payload: Some(payload),
+                signature,
+                public_key: signing_key.public_key().to_vec(),
+            };
+            let Ok(bytes) = postcard::to_stdvec(&msg) else {
+                return PeerSendOutcome::NotConnected;
+            };
+            bytes.into()
+        };
+        let priority = send_path.admission.registry().priority_for(&topic);
+        let wire = transport.wire_bytes_for_peer(peer, &raw_wire, priority);
+        let (mut reserved, _) = Self::reserve_recovery_targets(
+            egress_limiter,
+            topic,
+            vec![peer],
+            "IWANT",
+            &wire,
+            false,
+            priority,
+        );
+        let Some((_, reservation)) = reserved.pop() else {
+            return PeerSendOutcome::Deferred;
+        };
+        if supports_unsigned {
+            wave2_stats
+                .unsigned_control_batches_sent
+                .fetch_add(1, Ordering::Relaxed);
+            wave2_stats
+                .unsigned_control_ops_sent
+                .fetch_add(1, Ordering::Relaxed);
+            wave2_stats
+                .unsigned_control_bytes_sent
+                .fetch_add(wire.len() as u64, Ordering::Relaxed);
+        }
+        stage_stats.record_outbound(topic, "IWANT", wire.len(), 1);
+        Self::send_to_peer_with_timeout(
+            Arc::clone(transport),
+            Arc::clone(egress_limiter),
+            Arc::clone(stage_stats),
+            Arc::clone(&send_path.rtt_tracker),
+            Arc::clone(wave2_stats),
+            Arc::clone(&send_path.topic_peer_filter),
+            PeerSendRequest {
+                reservation,
+                topic,
+                extra_topics: Vec::new(),
+                peer,
+                stream_type: GossipStreamType::PubSub,
+                bytes: wire,
+                op: "IWANT",
+                send_timeout: None,
+            },
+        )
+        .await
+        .unwrap_or(PeerSendOutcome::NotConnected)
+    }
+
     /// Send an anti-entropy digest for a specific topic to a specific peer
     ///
     /// Collects cached message IDs and sends them as an `AntiEntropyPayload::Digest`.
@@ -15706,6 +16362,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             return Ok(());
         }
 
+        self.record_signed_control_reason(topic, peer, key_cache::CAP_UNSIGNED_CONTROL_V1);
         let ae_payload = AntiEntropyPayload::Digest { msg_ids };
         let payload_bytes = postcard::to_stdvec(&ae_payload)
             .map_err(|e| anyhow!("Failed to serialize anti-entropy payload: {}", e))?;
@@ -15841,6 +16498,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let critical_notify = Arc::clone(&self.critical_flush_notify);
         let confirmed_wave2_sessions = Arc::clone(&self.confirmed_wave2_sessions);
         let graft_timers_pending = Arc::clone(&self.wave2_graft_timers_pending);
+        let delayed_iwants_pending = Arc::clone(&self.delayed_iwants_pending);
         let critical_ihave_pending = Arc::clone(&self.wave2_critical_ihave_pending);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let initial_jitter = deterministic_jitter(
@@ -15885,6 +16543,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &send_path,
                             &confirmed_wave2_sessions,
                             &graft_timers_pending,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &in_flight_normal_peers,
                             max_due_grafts,
@@ -15897,6 +16556,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -15993,6 +16654,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &send_path,
                             &confirmed_wave2_sessions,
                             &graft_timers_pending,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &in_flight_normal_peers,
                             max_due_grafts,
@@ -16005,6 +16667,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16026,6 +16690,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &send_path,
                             &confirmed_wave2_sessions,
                             &graft_timers_pending,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &in_flight_normal_peers,
                             max_due_grafts,
@@ -16038,6 +16703,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16060,6 +16727,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &send_path,
                             &confirmed_wave2_sessions,
                             &graft_timers_pending,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &in_flight_normal_peers,
                             max_due_grafts,
@@ -16072,6 +16740,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             &mut wave2_in_flight,
                             &mut in_flight_normal_peers,
                             &mut in_flight_normal_tasks,
+                            &topics,
+                            &delayed_iwants_pending,
                             &critical_ihave_pending,
                             &transport,
                             &key_cache,
@@ -16136,6 +16806,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         send_path: &SendPathContext,
         confirmed_wave2_sessions: &Arc<AtomicUsize>,
         graft_timers_pending: &Arc<AtomicUsize>,
+        delayed_iwants_pending: &Arc<AtomicUsize>,
         critical_ihave_pending: &Arc<AtomicBool>,
         in_flight_normal_peers: &HashMap<PeerId, usize>,
         max_due_grafts: usize,
@@ -16145,12 +16816,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     ) -> PreparedWave2Work {
         let has_wave2 = confirmed_wave2_sessions.load(Ordering::Acquire) > 0;
         let has_grafts = graft_timers_pending.load(Ordering::Acquire) > 0;
+        let has_delayed_iwants = delayed_iwants_pending.load(Ordering::Acquire) > 0;
+        let has_timers = has_grafts || has_delayed_iwants;
         let has_crit = critical_ihave_pending.load(Ordering::Acquire);
         if !include_normal_bulk {
-            if !(has_grafts || has_wave2 && has_crit) {
+            if !(has_timers || (has_wave2 && has_crit)) {
                 return PreparedWave2Work::default();
             }
-        } else if !has_grafts && !has_wave2 {
+        } else if !has_timers && !has_wave2 {
             return PreparedWave2Work::default();
         }
         if has_wave2 && has_crit {
@@ -16160,39 +16833,44 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Snapshot peers with live confirmed CAP_UNSIGNED_CONTROL_V1, pruning
         // any disconnected/superseded sessions so `confirmed_wave2_sessions`
         // drops immediately to 0 once all Wave-2 peers disconnect.
-        let unsigned_peers: HashSet<PeerId> = if has_wave2 {
-            let candidates: Vec<saorsa_gossip_transport::AuthenticatedSession> = key_cache
-                .lock()
-                .map(|cache| cache.sessions())
-                .unwrap_or_default();
-            let mut set = HashSet::new();
-            let mut stale = Vec::new();
-            for session in candidates {
-                if transport.authenticated_session(session.peer) == Some(session) {
-                    if key_cache.lock().is_ok_and(|cache| {
-                        cache.supports_cap(session, key_cache::CAP_UNSIGNED_CONTROL_V1)
-                    }) {
-                        set.insert(session.peer);
-                    }
-                } else {
-                    stale.push(session);
-                }
-            }
-            if !stale.is_empty() {
-                for session in &stale {
-                    send_path.rtt_tracker.clear_srtt(&session.peer);
-                }
-                if let Ok(mut cache) = key_cache.lock() {
-                    for session in stale {
-                        cache.forget_stale(session);
+        let (unsigned_peers, stale_peers): (HashSet<PeerId>, HashSet<PeerId>) =
+            if has_wave2 || has_delayed_iwants {
+                let candidates: Vec<saorsa_gossip_transport::AuthenticatedSession> = key_cache
+                    .lock()
+                    .map(|cache| cache.sessions())
+                    .unwrap_or_default();
+                let mut set = HashSet::new();
+                let mut stale = Vec::new();
+                for session in candidates {
+                    if transport.authenticated_session(session.peer) == Some(session) {
+                        if key_cache.lock().is_ok_and(|cache| {
+                            cache.supports_cap(session, key_cache::CAP_UNSIGNED_CONTROL_V1)
+                        }) {
+                            set.insert(session.peer);
+                        }
+                    } else {
+                        stale.push(session);
                     }
                 }
-            }
-            set
-        } else {
-            HashSet::new()
-        };
-        if unsigned_peers.is_empty() && !has_grafts {
+                let mut disconnected_peer_ids = HashSet::with_capacity(stale.len());
+                if !stale.is_empty() {
+                    for session in &stale {
+                        if transport.authenticated_session(session.peer).is_none() {
+                            send_path.rtt_tracker.clear_srtt(&session.peer);
+                            disconnected_peer_ids.insert(session.peer);
+                        }
+                    }
+                    if let Ok(mut cache) = key_cache.lock() {
+                        for session in stale {
+                            cache.forget_stale(session);
+                        }
+                    }
+                }
+                (set, disconnected_peer_ids)
+            } else {
+                (HashSet::new(), HashSet::new())
+            };
+        if unsigned_peers.is_empty() && !has_timers {
             return PreparedWave2Work::default();
         }
 
@@ -16217,8 +16895,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         }
 
         let mut due_grafts: Vec<DueGraftTask> = Vec::new();
+        let mut due_delayed_iwants: Vec<DueDelayedIwantTask> = Vec::new();
         let mut per_peer_ops: HashMap<PeerId, Vec<PeerTopicIhaveOp>> = HashMap::new();
         let mut remaining_graft_timers: usize = 0;
+        let mut remaining_delayed_iwants: usize = 0;
         let peer_filter = topic_peer_filter_handle(&send_path.topic_peer_filter);
 
         {
@@ -16278,6 +16958,43 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     }
                     remaining_graft_timers =
                         remaining_graft_timers.saturating_add(state.pending_graft_timers.len());
+
+                    if !stale_peers.is_empty() && !state.pending_delayed_iwants.is_empty() {
+                        state
+                            .pending_delayed_iwants
+                            .retain(|_, entry| !stale_peers.contains(&entry.peer));
+                    }
+                    if peer_filter.is_some() && !state.pending_delayed_iwants.is_empty() {
+                        state.pending_delayed_iwants.retain(|_, entry| {
+                            if topic_peer_admitted_with(
+                                peer_filter.as_ref(),
+                                &topic_id,
+                                &entry.peer,
+                            ) {
+                                true
+                            } else {
+                                send_path
+                                    .wave2_stats
+                                    .peer_filter_outbound_blocked
+                                    .fetch_add(1, Ordering::Relaxed);
+                                false
+                            }
+                        });
+                    }
+                    let delayed_budget =
+                        max_due_grafts.saturating_sub(due_grafts.len() + due_delayed_iwants.len());
+                    let fired_delayed =
+                        state.take_due_delayed_iwants_at(now, delayed_budget, &unsigned_peers);
+                    remaining_delayed_iwants =
+                        remaining_delayed_iwants.saturating_add(state.pending_delayed_iwants.len());
+                    for (peer, msg_ids, closed_handshake_hold) in fired_delayed {
+                        due_delayed_iwants.push(DueDelayedIwantTask {
+                            topic: topic_id,
+                            peer,
+                            msg_ids,
+                            closed_handshake_hold,
+                        });
+                    }
 
                     if unsigned_peers.is_empty()
                         || state.pending_ihave.is_empty()
@@ -16453,6 +17170,17 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             // Exact re-sync under the all-shard write lock prevents any drift
             // from topic reaping or unsubscribe.
             graft_timers_pending.store(remaining_graft_timers, Ordering::Release);
+            delayed_iwants_pending.store(remaining_delayed_iwants, Ordering::Release);
+        }
+
+        if due_delayed_iwants.iter().any(|t| t.closed_handshake_hold) {
+            if let Ok(mut cache) = key_cache.lock() {
+                for task in &due_delayed_iwants {
+                    if task.closed_handshake_hold {
+                        cache.close_handshake_hold_if_due(task.peer, now);
+                    }
+                }
+            }
         }
 
         let mut batch_tasks: Vec<Wave2BatchSendTask> = Vec::new();
@@ -16542,6 +17270,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
         PreparedWave2Work {
             due_grafts,
+            due_delayed_iwants,
             batch_tasks,
         }
     }
@@ -16583,6 +17312,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         in_flight: &mut tokio::task::JoinSet<Wave2SendCompletion>,
         in_flight_normal_peers: &mut HashMap<PeerId, usize>,
         in_flight_normal_tasks: &mut HashMap<tokio::task::Id, PeerId>,
+        topics: &Arc<ShardedTopicMap>,
+        delayed_iwants_pending: &Arc<AtomicUsize>,
         critical_ihave_pending: &Arc<AtomicBool>,
         transport: &Arc<PolicyTransport<T>>,
         key_cache: &Arc<Mutex<key_cache::KeyCache>>,
@@ -16634,6 +17365,47 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     msg_id: task.msg_id,
                     has_more_fallbacks: task.has_more_fallbacks,
                     retry_count: task.retry_count,
+                    outcome,
+                }
+            });
+        }
+
+        for task in work.due_delayed_iwants {
+            if in_flight.len() >= critical_cap {
+                topics.rollback_delayed_iwant_task(
+                    delayed_iwants_pending,
+                    task.topic,
+                    task.peer,
+                    task.msg_ids,
+                    Instant::now(),
+                );
+                continue;
+            }
+            let transport = Arc::clone(transport);
+            let key_cache = Arc::clone(key_cache);
+            let signing_key = Arc::clone(signing_key);
+            let stage_stats = Arc::clone(stage_stats);
+            let wave2_stats = Arc::clone(wave2_stats);
+            let egress_limiter = Arc::clone(egress_limiter);
+            let send_path = send_path.clone();
+            in_flight.spawn(async move {
+                let outcome = Self::send_delayed_iwant_static(
+                    &transport,
+                    &key_cache,
+                    &signing_key,
+                    &stage_stats,
+                    &wave2_stats,
+                    &egress_limiter,
+                    &send_path,
+                    task.topic,
+                    task.peer,
+                    &task.msg_ids,
+                )
+                .await;
+                Wave2SendCompletion::DelayedIwant {
+                    topic: task.topic,
+                    peer: task.peer,
+                    msg_ids: task.msg_ids,
                     outcome,
                 }
             });
@@ -16924,6 +17696,71 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     PeerSendOutcome::Filtered => {}
                 }
             }
+            Wave2SendCompletion::DelayedIwant {
+                topic,
+                peer,
+                msg_ids,
+                outcome,
+            } => {
+                let mut guard = topics.write_topic(&topic).await;
+                let Some(state) = guard.get_mut(&topic) else {
+                    return;
+                };
+                let now = Instant::now();
+                match outcome {
+                    PeerSendOutcome::Sent { .. } => {
+                        for msg_id in &msg_ids {
+                            if let Some(entry) = state.outstanding_iwants.get_mut(msg_id) {
+                                if entry.peer == peer {
+                                    entry.requested_at = now;
+                                }
+                            }
+                        }
+                    }
+                    PeerSendOutcome::Deferred => {
+                        for msg_id in &msg_ids {
+                            if let Some(entry) = state.outstanding_iwants.get_mut(msg_id) {
+                                if entry.peer == peer {
+                                    entry.retry_pending = true;
+                                }
+                            }
+                        }
+                        if !state.retain_deferred_iwant(peer, &msg_ids, now) {
+                            for msg_id in &msg_ids {
+                                if state
+                                    .outstanding_iwants
+                                    .get(msg_id)
+                                    .is_some_and(|entry| entry.peer == peer)
+                                {
+                                    state.outstanding_iwants.remove(msg_id);
+                                }
+                            }
+                        }
+                    }
+                    PeerSendOutcome::TimedOut | PeerSendOutcome::NotConnected => {
+                        for msg_id in &msg_ids {
+                            if let Some(entry) = state.outstanding_iwants.get_mut(msg_id) {
+                                if entry.peer == peer {
+                                    entry.failures = entry.failures.saturating_add(1);
+                                    entry.retry_not_before =
+                                        Some(now + iwant_retry_backoff(entry.failures));
+                                }
+                            }
+                        }
+                    }
+                    PeerSendOutcome::Filtered => {
+                        for msg_id in &msg_ids {
+                            if state
+                                .outstanding_iwants
+                                .get(msg_id)
+                                .is_some_and(|entry| entry.peer == peer)
+                            {
+                                state.outstanding_iwants.remove(msg_id);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -16942,6 +17779,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             &send_path,
             &self.confirmed_wave2_sessions,
             &self.wave2_graft_timers_pending,
+            &self.delayed_iwants_pending,
             &self.wave2_critical_ihave_pending,
             &in_flight_normal_peers,
             WAVE2_FLUSH_MAX_CONCURRENT_SENDS + 32,
@@ -16955,6 +17793,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &self.topics,
+            &self.delayed_iwants_pending,
             &self.wave2_critical_ihave_pending,
             &self.transport,
             &self.key_cache,
@@ -17965,6 +18805,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         frames.get(&attempt.peer).unwrap_or(&bytes).len(),
                         1,
                     );
+                    if !use_unsigned_control {
+                        if let Some(reason) = transport.diagnose_signed_control_reason(
+                            topic_id,
+                            attempt.peer,
+                            key_cache::CAP_UNSIGNED_CONTROL_V1,
+                        ) {
+                            stage_stats.record_signed_control_sent(reason, 1);
+                        }
+                    }
                 }
                 if use_unsigned_control {
                     // #147: keep unsigned control telemetry consistent with
@@ -18908,6 +19757,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let stage_stats = Arc::clone(&self.stage_stats);
         let peer_scoring = Arc::clone(&self.peer_scoring);
         let graft_timers_pending = Arc::clone(&self.wave2_graft_timers_pending);
+        let delayed_iwants_pending = Arc::clone(&self.delayed_iwants_pending);
         let topic_idle_ttl = Duration::from_secs(TOPIC_IDLE_TTL_SECS);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -18931,6 +19781,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 let mut removed_suppressions = 0;
                 let mut idle_topics = Vec::new();
                 let mut remaining_graft_timers = 0usize;
+                let mut remaining_delayed_iwants = 0usize;
                 let mut topics_guard = topics.write_all().await;
                 for shard in topics_guard.iter_mut() {
                     removed_suppressions +=
@@ -18942,8 +19793,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                             .map(|s| s.pending_graft_timers.len())
                             .sum::<usize>(),
                     );
+                    remaining_delayed_iwants = remaining_delayed_iwants.saturating_add(
+                        shard
+                            .values()
+                            .map(|s| s.pending_delayed_iwants.len())
+                            .sum::<usize>(),
+                    );
                 }
                 graft_timers_pending.store(remaining_graft_timers, Ordering::Release);
+                delayed_iwants_pending.store(remaining_delayed_iwants, Ordering::Release);
                 let idle_count = idle_topics.len();
                 let after_suppression_len = stage_stats.suppressed_peer_count();
                 drop(topics_guard);
@@ -19138,9 +19996,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // Send digests without holding the lock
         for (topic_id, peer, msg_ids) in work {
             let priority = send_path.admission.registry().priority_for(&topic_id);
-            let wire_bytes: Option<Bytes> = if !transport.migration.registered(topic_id)
-                && transport.supports_unsigned_control_v1(peer)
-            {
+            let use_unsigned_ae = !transport.migration.registered(topic_id)
+                && transport.supports_unsigned_control_v1(peer);
+            let wire_bytes: Option<Bytes> = if use_unsigned_ae {
                 let mut capped = msg_ids;
                 capped.truncate(control_batch::MAX_IDS_PER_CONTROL_OP);
                 control_batch::encode_control_batch(vec![
@@ -19267,6 +20125,15 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 // x0x #380: outbound demand metering — one claimed
                 // anti-entropy wire send. Instrumentation only.
                 stage_stats.record_outbound(topic_id, "ANTI_ENTROPY", bytes.len(), 1);
+                if !use_unsigned_ae {
+                    if let Some(reason) = transport.diagnose_signed_control_reason(
+                        topic_id,
+                        attempt.peer,
+                        key_cache::CAP_UNSIGNED_CONTROL_V1,
+                    ) {
+                        stage_stats.record_signed_control_sent(reason, 1);
+                    }
+                }
                 let send_transport = Arc::clone(transport);
                 let send_stage_stats = Arc::clone(stage_stats);
                 let send_rtt_tracker = Arc::clone(&send_path.rtt_tracker);
@@ -19720,6 +20587,10 @@ impl<T: GossipTransport + 'static> PubSub for PlumtreePubSub<T> {
             Self::decrement_graft_timers_pending(
                 &self.wave2_graft_timers_pending,
                 removed.pending_graft_timers.len(),
+            );
+            Self::decrement_graft_timers_pending(
+                &self.delayed_iwants_pending,
+                removed.pending_delayed_iwants.len(),
             );
         }
         drop(topics);
@@ -40321,7 +41192,10 @@ mod tests {
         assert_eq!(causes_total.publish_targeted, 1);
         assert!(causes_total.relay_forward > 0);
         assert_eq!(causes_total.iwant_reply, 1);
-        assert_eq!(causes_total.anti_entropy_push, 2, "m1 and m2 pushed to D");
+        assert_eq!(
+            causes_total.anti_entropy_push, 0,
+            "P1.7 replies with AntiEntropyPayload::Response instead of blind-pushing EAGER"
+        );
     }
 }
 
@@ -40877,7 +41751,8 @@ mod wave1_136_tests {
         assert_eq!(iwant_served.signature, expected_sig);
         assert_eq!(iwant_served.public_key, expected_pk);
 
-        // 2. Anti-entropy digest push also serves the origin signature and public key verbatim.
+        // 2. Anti-entropy digest returns `AntiEntropyPayload::Response { missing_ids }`,
+        // and the follow-up IWANT pull serves the origin signature and public key verbatim.
         let digest_payload = Bytes::from(
             postcard::to_stdvec(&AntiEntropyPayload::Digest {
                 msg_ids: Vec::new(),
@@ -40900,6 +41775,22 @@ mod wave1_136_tests {
             .handle_anti_entropy(ae_peer, topic, ae_msg)
             .await
             .expect("anti-entropy handled");
+        let ae_response = transport
+            .sent_messages_of_kind_to(ae_peer, MessageKind::AntiEntropy)
+            .into_iter()
+            .last()
+            .expect("anti-entropy Response emitted");
+        let AntiEntropyPayload::Response { missing_ids } =
+            postcard::from_bytes(ae_response.payload.as_deref().expect("ae response payload"))
+                .expect("decode ae response")
+        else {
+            panic!("expected AntiEntropyPayload::Response");
+        };
+        assert!(missing_ids.contains(&[51u8; 32]));
+        pubsub
+            .handle_iwant(ae_peer, topic, missing_ids)
+            .await
+            .expect("ae follow-up iwant");
         let ae_served = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 let frames = transport.sent_messages_of_kind_to(ae_peer, MessageKind::Eager);
@@ -40910,7 +41801,7 @@ mod wave1_136_tests {
             }
         })
         .await
-        .expect("anti-entropy EAGER served");
+        .expect("anti-entropy follow-up EAGER served");
         assert_eq!(ae_served.signature, expected_sig);
         assert_eq!(ae_served.public_key, expected_pk);
     }
@@ -43615,6 +44506,7 @@ mod wave1_136_tests {
             &send_path,
             &host.confirmed_wave2_sessions,
             &host.wave2_graft_timers_pending,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &in_flight_normal_peers,
             32,
@@ -43654,6 +44546,8 @@ mod wave1_136_tests {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &host.topics,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &host.transport,
             &host.key_cache,
@@ -43703,6 +44597,8 @@ mod wave1_136_tests {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &host.topics,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &host.transport,
             &host.key_cache,
@@ -43713,6 +44609,7 @@ mod wave1_136_tests {
             &send_path,
             PreparedWave2Work {
                 due_grafts: Vec::new(),
+                due_delayed_iwants: Vec::new(),
                 batch_tasks: vec![Wave2BatchSendTask {
                     peer: w2.peer_id,
                     primary_topic: topic,
@@ -43746,6 +44643,7 @@ mod wave1_136_tests {
             &send_path,
             &host.confirmed_wave2_sessions,
             &host.wave2_graft_timers_pending,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &in_flight_normal_peers,
             32,
@@ -43759,6 +44657,8 @@ mod wave1_136_tests {
             &mut in_flight,
             &mut in_flight_normal_peers,
             &mut in_flight_normal_tasks,
+            &host.topics,
+            &host.delayed_iwants_pending,
             &host.wave2_critical_ihave_pending,
             &host.transport,
             &host.key_cache,

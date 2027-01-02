@@ -141,6 +141,96 @@ impl EagerSendCauseSnapshot {
     }
 }
 
+/// Reason a 1-hop control frame was sent signed rather than inside an unsigned
+/// `SGCB` batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignedControlReason {
+    NoSession,
+    GenerationMismatch,
+    NoHello,
+    CapsMissing,
+    CapsUnacked,
+    CapBitAbsent,
+    LegacyRegisteredTopic,
+}
+
+impl SignedControlReason {
+    const COUNT: usize = 7;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::NoSession => 0,
+            Self::GenerationMismatch => 1,
+            Self::NoHello => 2,
+            Self::CapsMissing => 3,
+            Self::CapsUnacked => 4,
+            Self::CapBitAbsent => 5,
+            Self::LegacyRegisteredTopic => 6,
+        }
+    }
+}
+
+/// Lock-free diagnostic counters for outbound signed 1-hop control frames.
+#[derive(Debug, Default)]
+pub(crate) struct SignedControlSentMeters {
+    sends: [AtomicU64; SignedControlReason::COUNT],
+}
+
+impl SignedControlSentMeters {
+    pub(crate) fn record(&self, reason: SignedControlReason, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.sends[reason.index()].fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> SignedControlSentSnapshot {
+        let load = |reason: SignedControlReason| self.sends[reason.index()].load(Ordering::Relaxed);
+        SignedControlSentSnapshot {
+            no_session: load(SignedControlReason::NoSession),
+            generation_mismatch: load(SignedControlReason::GenerationMismatch),
+            no_hello: load(SignedControlReason::NoHello),
+            caps_missing: load(SignedControlReason::CapsMissing),
+            caps_unacked: load(SignedControlReason::CapsUnacked),
+            cap_bit_absent: load(SignedControlReason::CapBitAbsent),
+            legacy_registered_topic: load(SignedControlReason::LegacyRegisteredTopic),
+        }
+    }
+}
+
+/// Cumulative outbound signed 1-hop control frames split by fallback reason.
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct SignedControlSentSnapshot {
+    /// Target peer had no active authenticated transport session or `KeyCache` entry.
+    pub no_session: u64,
+    /// Transport session generation differed from the `KeyCache` session generation.
+    pub generation_mismatch: u64,
+    /// Mutual `Control::Hello` exchange had not yet completed on the session.
+    pub no_hello: u64,
+    /// Peer had not yet sent `Control::Capabilities` on the session.
+    pub caps_missing: u64,
+    /// Peer sent `Control::Capabilities` without yet confirming our capabilities.
+    pub caps_unacked: u64,
+    /// Negotiated capability bitmask lacked the required unsigned-control bit.
+    pub cap_bit_absent: u64,
+    /// Topic is registered in `LegacyMigration` and requires signed outer frames.
+    pub legacy_registered_topic: u64,
+}
+
+impl SignedControlSentSnapshot {
+    /// Sum across all signed-control fallback reasons.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.no_session
+            + self.generation_mismatch
+            + self.no_hello
+            + self.caps_missing
+            + self.caps_unacked
+            + self.cap_bit_absent
+            + self.legacy_registered_topic
+    }
+}
+
 /// One Space-Saving slot.
 #[derive(Debug, Clone, Copy)]
 struct SignerSlot {

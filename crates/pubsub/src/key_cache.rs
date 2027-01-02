@@ -54,6 +54,12 @@ const CONTROL_REFILL_PER_SEC: f64 = 4.0;
 /// as idempotent) is retried.
 const MAX_HANDSHAKE_RETRIES: u8 = 4;
 const HANDSHAKE_RETRY_BASE: Duration = Duration::from_secs(1);
+const CAPS_REPROBE_DELAYS: [Duration; 3] = [
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3_600),
+];
+const HANDSHAKE_HOLD_SESSION_CUTOFF: Duration = Duration::from_secs(16);
 
 fn handshake_retry_delay(retries: u8) -> Duration {
     HANDSHAKE_RETRY_BASE.saturating_mul(1u32 << retries.min(MAX_HANDSHAKE_RETRIES))
@@ -75,12 +81,20 @@ pub(crate) const CAP_CONTENT_BOUND_MSG_ID: u64 = 1 << 3;
 pub(crate) const CAP_PRIORITY_HINT_V1: u64 = 1 << 4;
 pub(crate) const CAP_SINGLE_SIG_V1: u64 = 1 << 5;
 pub(crate) const SINGLE_SIG_SESSION_CAPS: u64 = CAP_SINGLE_SIG_V1 | CAP_CONTENT_BOUND_MSG_ID;
+// Bit 6 (`1 << 6`) is reserved for `CAP_KEY_DOMAIN_V1`.
+/// P1.6: carry post-confirmation `KeyCache` controls (`Ack`, `Request`,
+/// `Response`, and subsequent `Capabilities` — never `Hello`) unsigned inside
+/// `\xffSGCB\x01`.
+pub(crate) const CAP_UNSIGNED_KEY_CONTROL_V1: u64 = 1 << 7;
+pub(crate) const UNSIGNED_KEY_CONTROL_CAPS: u64 =
+    CAP_UNSIGNED_CONTROL_V1 | CAP_UNSIGNED_KEY_CONTROL_V1;
 /// Full Wave 2 capability bitmask advertised by this build.
 pub(crate) const LOCAL_WAVE2_CAPS: u64 = CAP_WIRE_PRUNE_GRAFT
     | CAP_IDONTWANT
     | CAP_UNSIGNED_CONTROL_V1
     | CAP_CONTENT_BOUND_MSG_ID
-    | CAP_PRIORITY_HINT_V1;
+    | CAP_PRIORITY_HINT_V1
+    | CAP_UNSIGNED_KEY_CONTROL_V1;
 
 pub(crate) fn has_priority_hint(bytes: &[u8]) -> bool {
     bytes.starts_with(PRIORITY_HINT_MARKER)
@@ -415,6 +429,25 @@ pub(crate) fn decode_control(payload: &[u8]) -> Result<Control> {
     Ok(value.body)
 }
 
+/// Allocation-free preflight for `HopControlOp::KeyControl` payloads carried
+/// inside `\xffSGCB\x01`, rejecting `Control::Hello` (discriminant `0`) so
+/// initial and session-reset `Hello` frames always remain ML-DSA-65 signed.
+pub(crate) fn preflight_unsigned_key_control(payload: &[u8]) -> Result<()> {
+    ensure!(
+        (10..=MAX_KEY_CACHE_CONTROL_BYTES).contains(&payload.len()),
+        "invalid unsigned key-cache control payload size"
+    );
+    ensure!(
+        payload[..8] == CONTROL_MAGIC && payload[8] == 1,
+        "invalid key-cache control magic or version"
+    );
+    ensure!(
+        matches!(payload[9], 1..=4),
+        "key-cache Hello must remain ML-DSA-65 signed"
+    );
+    Ok(())
+}
+
 fn validate_control(control: &Control) -> Result<()> {
     match control {
         Control::Hello { key_ref_version } => {
@@ -522,8 +555,11 @@ struct SessionState {
     /// An actual `Hello` frame arrived (`hello_received` can also be implied
     /// by `Capabilities`).
     hello_frame_received: bool,
+    hello_first_sent_at: Option<Instant>,
     hello_last_sent_at: Option<Instant>,
     hello_retries: u8,
+    handshake_hold_until: Option<Instant>,
+    handshake_hold_done: bool,
     caps_sent: bool,
     caps_pending: bool,
     caps_received: bool,
@@ -532,6 +568,7 @@ struct SessionState {
     caps_ack_pending: bool,
     caps_last_sent_at: Option<Instant>,
     caps_retries: u8,
+    caps_reprobes: u8,
     caps_reack_count: u8,
     peer_acked_our_caps: bool,
     /// A confirmed peer sent another `Hello`, so it has probably lost its
@@ -554,8 +591,11 @@ impl SessionState {
             hello_pending: false,
             hello_received: false,
             hello_frame_received: false,
+            hello_first_sent_at: None,
             hello_last_sent_at: None,
             hello_retries: 0,
+            handshake_hold_until: None,
+            handshake_hold_done: false,
             caps_sent: false,
             caps_pending: false,
             caps_received: false,
@@ -564,6 +604,7 @@ impl SessionState {
             caps_ack_pending: false,
             caps_last_sent_at: None,
             caps_retries: 0,
+            caps_reprobes: 0,
             caps_reack_count: 0,
             peer_acked_our_caps: false,
             replay_adverts: false,
@@ -850,9 +891,11 @@ impl KeyCache {
                         // Each confirmed episode earns a fresh retry budget,
                         // so repeated state loss stays recoverable.
                         state.caps_retries = 0;
+                        state.caps_reprobes = 0;
                         state.caps_reack_count = 0;
                     }
                     state.peer_acked_our_caps = true;
+                    state.handshake_hold_done = true;
                     replay_adverts = std::mem::take(&mut state.replay_adverts);
                 }
                 // A verified, adjacent-peer-signed `Control::Capabilities` is
@@ -874,6 +917,146 @@ impl KeyCache {
         }
         self.sync_confirmed_wave2_sessions();
         Ok(replay_adverts)
+    }
+
+    /// Free zero-byte heal (P1.5): an authenticated unsigned `SGCB` batch can
+    /// only be emitted by a peer whose own `supports_cap(CAP_UNSIGNED_CONTROL_V1)`
+    /// is true (meaning it already holds our `Capabilities` and our echo).
+    /// When we already hold its `Capabilities` flags and it is not resyncing,
+    /// treat the authenticated batch as confirming our `Capabilities`.
+    pub(crate) fn confirm_from_authenticated_control_batch(
+        &mut self,
+        session: AuthenticatedSession,
+    ) -> bool {
+        let mut newly_confirmed = false;
+        if let Some(state) = self.sessions.get_mut(&session.peer) {
+            if state.generation == session.generation
+                && self.local_caps != 0
+                && state.hello_sent
+                && state.hello_received
+                && state.caps_sent
+                && state.caps_received
+                && !state.peer_acked_our_caps
+                && !state.peer_resyncing()
+                && (self.local_caps & state.peer_caps & CAP_UNSIGNED_CONTROL_V1)
+                    == CAP_UNSIGNED_CONTROL_V1
+            {
+                state.peer_acked_our_caps = true;
+                state.caps_retries = 0;
+                state.caps_reprobes = 0;
+                state.caps_reack_count = 0;
+                state.handshake_hold_done = true;
+                newly_confirmed = true;
+            }
+        }
+        if newly_confirmed {
+            self.sync_confirmed_wave2_sessions();
+        }
+        newly_confirmed
+    }
+
+    pub(crate) fn is_session_wave2_confirmed(&self, session: AuthenticatedSession) -> bool {
+        self.sessions.get(&session.peer).is_some_and(|state| {
+            state.generation == session.generation && state.is_wave2_confirmed(self.local_caps)
+        })
+    }
+
+    /// Remaining once-per-generation handshake hold duration while
+    /// `hello_sent && !wave2_confirmed`.
+    pub(crate) fn handshake_hold_remaining(
+        &mut self,
+        session: AuthenticatedSession,
+        hold_duration: Duration,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.local_caps == 0 {
+            return None;
+        }
+        let state = self.sessions.get_mut(&session.peer)?;
+        if state.generation != session.generation
+            || state.handshake_hold_done
+            || !state.hello_sent
+            || state.is_wave2_confirmed(self.local_caps)
+        {
+            return None;
+        }
+        if state
+            .hello_first_sent_at
+            .is_some_and(|t0| now.saturating_duration_since(t0) > HANDSHAKE_HOLD_SESSION_CUTOFF)
+        {
+            state.handshake_hold_done = true;
+            return None;
+        }
+        let deadline = *state
+            .handshake_hold_until
+            .get_or_insert(now + hold_duration);
+        if now < deadline {
+            Some(deadline - now)
+        } else {
+            state.handshake_hold_done = true;
+            None
+        }
+    }
+
+    pub(crate) fn close_handshake_hold_if_due(&mut self, peer: PeerId, now: Instant) {
+        if let Some(state) = self.sessions.get_mut(&peer) {
+            if state.handshake_hold_until.is_some_and(|until| now >= until)
+                || state.is_wave2_confirmed(self.local_caps)
+            {
+                state.handshake_hold_done = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_handshake_hold(&mut self, peer: PeerId) {
+        if let Some(state) = self.sessions.get_mut(&peer) {
+            state.handshake_hold_done = true;
+        }
+    }
+
+    pub(crate) fn can_send_unsigned_key_control(
+        &self,
+        session: AuthenticatedSession,
+        control: &Control,
+    ) -> bool {
+        if matches!(control, Control::Hello { .. }) {
+            return false;
+        }
+        let Some(state) = self.sessions.get(&session.peer) else {
+            return false;
+        };
+        if matches!(control, Control::Capabilities { .. }) && state.replay_adverts {
+            return false;
+        }
+        self.supports_cap(session, UNSIGNED_KEY_CONTROL_CAPS)
+    }
+
+    pub(crate) fn diagnose_unsigned_cap_miss(
+        &self,
+        session: AuthenticatedSession,
+        cap: u64,
+    ) -> Option<crate::ingress_meters::SignedControlReason> {
+        use crate::ingress_meters::SignedControlReason;
+        if self.supports_cap(session, cap) {
+            return None;
+        }
+        let Some(state) = self.sessions.get(&session.peer) else {
+            return Some(SignedControlReason::NoSession);
+        };
+        if state.generation != session.generation {
+            return Some(SignedControlReason::GenerationMismatch);
+        }
+        if !(state.hello_sent && state.hello_received) {
+            return Some(SignedControlReason::NoHello);
+        }
+        if !state.caps_received {
+            return Some(SignedControlReason::CapsMissing);
+        }
+        if !state.peer_acked_our_caps {
+            return Some(SignedControlReason::CapsUnacked);
+        }
+        Some(SignedControlReason::CapBitAbsent)
     }
 
     pub(crate) fn received_hello(&mut self, session: AuthenticatedSession) {
@@ -1181,6 +1364,7 @@ impl KeyCache {
                 return None;
             }
             state.hello_pending = true;
+            state.hello_first_sent_at.get_or_insert(now);
             state.hello_last_sent_at = Some(now);
             return Some(Control::Hello { key_ref_version: 1 });
         }
@@ -1260,10 +1444,8 @@ impl KeyCache {
             && !state.caps_ack_pending
         {
             // Until the peer has sent Capabilities it may be a genuine legacy
-            // peer, which must see at most one Capabilities probe per session.
-            // Retry Hello instead: that unblocks a peer which lost our first
-            // Hello. If both sides' Capabilities were lost, the session stays
-            // on signed v3 frames until its next generation.
+            // peer: keep fast retries on Hello (`1, 2, 4, 8 s`) so a peer that
+            // lost our first Hello unblocks without extra Capabilities probes.
             let probe_hello = !state.caps_received;
             let retries = if probe_hello {
                 state.hello_retries
@@ -1271,35 +1453,56 @@ impl KeyCache {
                 state.caps_retries
             };
             let last_sent = state.hello_last_sent_at.max(state.caps_last_sent_at);
-            let due = retries < MAX_HANDSHAKE_RETRIES
-                && last_sent.is_some_and(|last| {
+            if retries < MAX_HANDSHAKE_RETRIES {
+                let due = last_sent.is_some_and(|last| {
                     now.saturating_duration_since(last) >= handshake_retry_delay(retries)
                 });
-            if !due || !state.consume_token(now) {
-                return None;
+                if !due || !state.consume_token(now) {
+                    return None;
+                }
+                if probe_hello {
+                    state.hello_pending = true;
+                    state.hello_retries = state.hello_retries.saturating_add(1);
+                    state.hello_last_sent_at = Some(now);
+                    return Some(Control::Hello { key_ref_version: 1 });
+                }
+                state.caps_retries = state.caps_retries.saturating_add(1);
+                state.caps_last_sent_at = Some(now);
+                // The first retry repeats our confirmation echo, which heals a
+                // lost echo even against an unmodified peer. Later retries send
+                // `acked_peer_flags: None`, which asks a retry-aware peer to
+                // repeat its own echo.
+                let acked_peer_flags = (state.caps_retries == 1).then_some(state.peer_caps);
+                if acked_peer_flags.is_some() {
+                    state.caps_ack_pending = true;
+                } else {
+                    state.caps_pending = true;
+                }
+                return Some(Control::Capabilities {
+                    flags: self.local_caps,
+                    acked_peer_flags,
+                });
             }
-            if probe_hello {
-                state.hello_pending = true;
-                state.hello_retries = state.hello_retries.saturating_add(1);
-                state.hello_last_sent_at = Some(now);
-                return Some(Control::Hello { key_ref_version: 1 });
+            // After fast retries, peers that proved key-ref support (`hello_sent`
+            // and `hello_received`) receive at most three spaced re-probes (`+60 s`,
+            // `+10 min`, `+1 h`) with `acked_peer_flags: None`, then stop permanently.
+            if state.hello_sent
+                && state.hello_received
+                && usize::from(state.caps_reprobes) < CAPS_REPROBE_DELAYS.len()
+            {
+                let delay = CAPS_REPROBE_DELAYS[usize::from(state.caps_reprobes)];
+                let due =
+                    last_sent.is_some_and(|last| now.saturating_duration_since(last) >= delay);
+                if due && state.consume_token(now) {
+                    state.caps_reprobes = state.caps_reprobes.saturating_add(1);
+                    state.caps_pending = true;
+                    state.caps_last_sent_at = Some(now);
+                    return Some(Control::Capabilities {
+                        flags: self.local_caps,
+                        acked_peer_flags: None,
+                    });
+                }
             }
-            state.caps_retries = state.caps_retries.saturating_add(1);
-            state.caps_last_sent_at = Some(now);
-            // The first retry repeats our confirmation echo, which heals a
-            // lost echo even against an unmodified peer. Later retries send
-            // `acked_peer_flags: None`, which asks a retry-aware peer to
-            // repeat its own echo.
-            let acked_peer_flags = (state.caps_retries == 1).then_some(state.peer_caps);
-            if acked_peer_flags.is_some() {
-                state.caps_ack_pending = true;
-            } else {
-                state.caps_pending = true;
-            }
-            return Some(Control::Capabilities {
-                flags: self.local_caps,
-                acked_peer_flags,
-            });
         }
         None
     }

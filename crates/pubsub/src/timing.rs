@@ -91,6 +91,12 @@ pub(crate) const GRAFT_PRIMARY_DELAY_DEFAULT: Duration = Duration::from_millis(2
 /// scale up to `max(primary_delay, GRAFT_FALLBACK_DELAY_MIN)`.
 pub(crate) const GRAFT_FALLBACK_DELAY_MIN: Duration = Duration::from_millis(120);
 
+/// Minimum handshake hold delay for IHAVE pulls while `hello_sent && !wave2_confirmed`.
+pub(crate) const HANDSHAKE_HOLD_MIN: Duration = Duration::from_millis(300);
+
+/// Maximum handshake hold delay for IHAVE pulls while `hello_sent && !wave2_confirmed`.
+pub(crate) const HANDSHAKE_HOLD_MAX: Duration = Duration::from_millis(1_500);
+
 /// Maximum number of peers retained in [`PerPeerRttTracker`]. Bounds memory
 /// strictly under peer churn while staying well above live mesh sizes.
 pub(crate) const PER_PEER_RTT_MAX_PEERS: usize = 4_096;
@@ -129,6 +135,15 @@ pub(crate) fn compute_graft_fallback_delay(
     flush_interval: Duration,
 ) -> Duration {
     compute_graft_primary_delay(srtt, flush_interval).max(GRAFT_FALLBACK_DELAY_MIN)
+}
+
+/// Compute the handshake hold delay `clamp(3 * SRTT, 300ms, 1500ms)` while
+/// `hello_sent && !wave2_confirmed`.
+#[must_use]
+pub(crate) fn compute_handshake_hold_delay(srtt: Option<Duration>) -> Duration {
+    let base = srtt.unwrap_or(GRAFT_PRIMARY_DELAY_DEFAULT);
+    base.saturating_mul(3)
+        .clamp(HANDSHAKE_HOLD_MIN, HANDSHAKE_HOLD_MAX)
 }
 
 /// Per-peer sliding-window p95 tracker for observed send durations, plus a
@@ -1017,5 +1032,25 @@ mod tests {
         assert_eq!(t.sample_count(&p(1)), 1);
         // Before: 4 s cold default.
         assert_eq!(t.adaptive_timeout(&p(1), cold), PER_PEER_TIMEOUT_CEILING);
+    }
+
+    #[test]
+    fn handshake_hold_clamps_three_times_srtt_between_300ms_and_1500ms() {
+        assert_eq!(
+            compute_handshake_hold_delay(None),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            compute_handshake_hold_delay(Some(Duration::from_millis(20))),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            compute_handshake_hold_delay(Some(Duration::from_millis(200))),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            compute_handshake_hold_delay(Some(Duration::from_millis(900))),
+            Duration::from_millis(1_500)
+        );
     }
 }

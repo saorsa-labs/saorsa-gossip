@@ -5246,9 +5246,13 @@ struct TopicState {
     /// Wave 2 (#137): short cooldown (1 s, hard-capped at 256 entries) preventing
     /// wire `PRUNE` bursts when an asymmetric peer sends duplicate EAGER frames.
     last_wire_prune_sent: HashMap<PeerId, Instant>,
-    /// Cached bitmask of flush-relevant dirty categories for this topic
-    /// (synchronized by [`ShardedTopicMap`] RAII write guards on drop).
-    cached_dirty_flags: u8,
+    /// Lazily allocated bounded LRU+TTL of BLAKE3 payload hashes delivered via
+    /// single-hop (`ttl <= 1`) target-only frames. Kept strictly separate from
+    /// `message_cache`, `v3_seen_ids`, and `replay_cache` so a single-hop
+    /// receipt never suppresses a subsequent `ttl > 1` mesh relay/IHAVE (or
+    /// enables v3 `ttl = 1` relay silencing), while still deduping repeated
+    /// single-hop arrivals and avoiding a second local subscriber delivery.
+    single_hop_delivered_payloads: Option<LruCache<[u8; 32], Instant>>,
 }
 
 const DIRTY_CAT_GRAFT_TIMER: usize = 0;
@@ -5297,6 +5301,33 @@ impl TopicState {
             flags |= DIRTY_LEGACY_CONTROL;
         }
         flags
+    }
+
+    fn has_live_single_hop_delivered(&self, payload: &[u8], now: Instant) -> bool {
+        let Some(cache) = self.single_hop_delivered_payloads.as_ref() else {
+            return false;
+        };
+        let hash = *blake3::hash(payload).as_bytes();
+        cache
+            .peek(&hash)
+            .is_some_and(|seen_at| now.saturating_duration_since(*seen_at) < self.replay_ttl)
+    }
+
+    fn record_single_hop_delivered(&mut self, payload: &[u8], now: Instant) {
+        let hash = *blake3::hash(payload).as_bytes();
+        self.single_hop_delivered_payloads
+            .get_or_insert_with(|| LruCache::sparse(replay_cache_capacity()))
+            .put(hash, now);
+    }
+
+    fn take_live_single_hop_delivered(&mut self, payload: &[u8], now: Instant) -> bool {
+        let Some(cache) = self.single_hop_delivered_payloads.as_mut() else {
+            return false;
+        };
+        let hash = *blake3::hash(payload).as_bytes();
+        cache
+            .pop(&hash)
+            .is_some_and(|seen_at| now.saturating_duration_since(seen_at) < self.replay_ttl)
     }
 
     fn refresh_preferred_eager_ceiling(&mut self) {
@@ -5639,7 +5670,7 @@ impl TopicState {
             v3_seen_ids: None,
             signer_dup_buckets: None,
             last_wire_prune_sent: HashMap::new(),
-            cached_dirty_flags: 0,
+            single_hop_delivered_payloads: None,
         }
     }
 
@@ -8506,9 +8537,13 @@ pub trait PubSub: Send + Sync {
         self.publish(topic, data).await.map(|()| None)
     }
 
-    /// Send a single-hop `EAGER` frame directly to one explicit connected peer
-    /// only, with zero mesh fan-out, zero `IHAVE` broadcast, and zero
-    /// modification to `eager_peers`.
+    /// Send a single-hop `EAGER` frame (`ttl = 1`) directly to one explicit
+    /// connected peer only, with zero mesh fan-out, zero `IHAVE` broadcast,
+    /// and zero modification to `eager_peers`.
+    ///
+    /// Note: recipient-side non-forwarding relies on an upgraded recipient
+    /// enforcing `ttl <= 1`; legacy peers without the `ttl` check may still
+    /// relay the received `EAGER` frame.
     async fn publish_to_peer_only(
         &self,
         _topic: TopicId,
@@ -8786,11 +8821,14 @@ impl TopicShard {
         topic: TopicId,
         bits: &[Box<[AtomicU64]>; DIRTY_CAT_COUNT],
     ) {
-        if let Some(state) = self.topics.get_mut(&topic) {
+        if let Some(state) = self.topics.get(&topic) {
+            let old_flags = if self.dirty.is_empty() {
+                0
+            } else {
+                self.dirty.get(&topic).copied().unwrap_or(0)
+            };
             let new_flags = state.compute_dirty_flags();
-            let old_flags = state.cached_dirty_flags;
             if new_flags != old_flags {
-                state.cached_dirty_flags = new_flags;
                 self.apply_dirty_delta(shard_idx, topic, old_flags, new_flags, bits);
             }
         } else if let Some(old_flags) = self.dirty.remove(&topic) {
@@ -8816,9 +8854,8 @@ impl TopicShard {
         let prev_counts = self.dirty_counts;
         self.dirty.clear();
         self.dirty_counts = [0; DIRTY_CAT_COUNT];
-        for (&topic, state) in self.topics.iter_mut() {
+        for (&topic, state) in self.topics.iter() {
             let flags = state.compute_dirty_flags();
-            state.cached_dirty_flags = flags;
             if flags != 0 {
                 self.dirty.insert(topic, flags);
                 for (cat, count) in self.dirty_counts.iter_mut().enumerate() {
@@ -13862,9 +13899,14 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
     /// Unlike [`Self::publish_local_with_target`], this performs:
     /// - zero mesh EAGER fan-out,
     /// - zero `IHAVE` broadcast or `pending_ihave` enqueue,
-    /// - zero modification to `eager_peers` or `lazy_peers` (on sender or recipient),
+    /// - zero modification to `eager_peers` or `lazy_peers` (on sender, and on
+    ///   upgraded recipients that enforce `ttl <= 1`),
     /// - zero local subscriber echo or stranded-publish retry, and
     /// - zero ML-DSA signing work when `target` is already known disconnected.
+    ///
+    /// Note: recipient-side non-forwarding (`ttl <= 1`) requires an upgraded
+    /// recipient; legacy peers without the `ttl` check may still relay the
+    /// frame.
     pub async fn publish_to_peer_only(
         &self,
         topic: TopicId,
@@ -14562,6 +14604,12 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         inner_validator: Option<(Arc<dyn InnerSignatureValidator>, Bytes)>,
     ) -> Result<()> {
         let single_sig_only = inner_validator.is_some();
+        // Single-hop target-only EAGER (`ttl <= 1`, e.g. `publish_to_peer_only`)
+        // is delivered to local subscribers only: never mutate mesh membership
+        // (including duplicate-triggered PRUNE), never emit wire PRUNE or
+        // IDONTWANT, never forward to eager peers, never enqueue IHAVE, and
+        // never serve via IWANT/anti-entropy.
+        let single_hop_only = message.header.ttl <= 1;
         anyhow::ensure!(
             message.header.topic == topic && message.header.kind == MessageKind::Eager,
             "EAGER header mismatch"
@@ -14671,15 +14719,20 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             let lock_started = Instant::now();
             let topics = self.topics.read_topic(&topic).await;
             self.record_stage(PubSubStage::DedupeLockAcquireRead, lock_started);
-            let (duplicate, payload_replay, upgrade_candidate) =
-                topics.get(&topic).map_or((false, false, false), |state| {
+            let (duplicate, payload_replay, upgrade_candidate, single_hop_dup) = topics
+                .get(&topic)
+                .map_or((false, false, false, false), |state| {
                     let dup = state.has_message(&msg_id);
                     let replay = !dup
                         && message
                             .payload
                             .as_deref()
                             .is_some_and(|p| state.has_live_payload_replay(p));
+                    // Never upgrade a cached mesh entry's header using a
+                    // single-hop (`ttl <= 1`) frame, which would overwrite
+                    // `ttl` with 1.
                     let upgrade = dup
+                        && !single_hop_only
                         && !single_sig_only
                         && is_v3
                         && message.signature.len() == key_cache::SIGNATURE_BYTES
@@ -14700,10 +14753,28 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         && self.has_non_single_sig_peer_for_message(
                             &topic, state, &msg_id, from, probe_now,
                         );
-                    (dup, replay, upgrade)
+                    let sh_dup = !dup
+                        && !replay
+                        && single_hop_only
+                        && message
+                            .payload
+                            .as_deref()
+                            .is_some_and(|p| state.has_live_single_hop_delivered(p, probe_now));
+                    (dup, replay, upgrade, sh_dup)
                 });
             drop(topics);
+            if single_hop_dup {
+                self.stage_stats.record_eager_duplicate_dropped_pre_verify();
+                return Ok(());
+            }
             if duplicate {
+                if single_hop_only {
+                    if !single_sig_only {
+                        self.note_duplicate_inbound_key(&message, session);
+                    }
+                    self.stage_stats.record_eager_duplicate_dropped_pre_verify();
+                    return Ok(());
+                }
                 let verified_upgrade = if upgrade_candidate {
                     let now_secs = Self::current_unix_secs();
                     let header_fresh = message.header.created_at_secs.is_some_and(|created_at| {
@@ -14769,9 +14840,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     }
                     if !state.allow_duplicate_from_peer(from, now) {
                         // Still emit at most 1/s wire PRUNE so a fast asymmetric
-                        // duplicate stream gets pruned even while rate-limited.
-                        let send_wire_prune =
-                            state.should_send_wire_prune_for_duplicate_at(from, now);
+                        // duplicate stream gets pruned even while rate-limited
+                        // (never for single-hop `ttl <= 1` target-only frames).
+                        let send_wire_prune = !single_hop_only
+                            && state.should_send_wire_prune_for_duplicate_at(from, now);
                         self.wave2_stats
                             .duplicate_rate_limited
                             .fetch_add(1, Ordering::Relaxed);
@@ -14792,7 +14864,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     // Wave 2 (#137): also emit wire PRUNE to Wave-2 peers
                     // (including asymmetric peers already in `lazy_peers` that
                     // still have us in their eager set!).
-                    if !state.is_pinned_preferred_eager_at(from, now)
+                    // Single-hop target-only frames (`ttl <= 1`) never mutate
+                    // mesh membership or emit wire PRUNE / IDONTWANT.
+                    if !single_hop_only
+                        && !state.is_pinned_preferred_eager_at(from, now)
                         && state.prune_peer_for_duplicate_at(from, now)
                     {
                         self.stage_stats.record_prune();
@@ -14800,9 +14875,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                         // delivery deficit — sticky across a later re-graft.
                         self.peer_scoring.record_mesh_pruned(topic, from);
                     }
-                    let send_wire_prune = state.should_send_wire_prune_for_duplicate_at(from, now);
-                    let idontwant_targets: Vec<PeerId> = if payload_len
-                        >= IDONTWANT_MIN_PAYLOAD_BYTES
+                    let send_wire_prune = !single_hop_only
+                        && state.should_send_wire_prune_for_duplicate_at(from, now);
+                    let idontwant_targets: Vec<PeerId> = if !single_hop_only
+                        && payload_len >= IDONTWANT_MIN_PAYLOAD_BYTES
                         && state.message_cache.contains(&msg_id)
                         && state.claim_idontwant_emit(msg_id, now)
                     {
@@ -14827,6 +14903,11 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     return Ok(());
                 }
             } else if payload_replay {
+                if single_hop_only {
+                    self.stage_stats
+                        .record_payload_replay_dropped_pre_verify(topic);
+                    return Ok(());
+                }
                 // Wave 1 (#136, P2b): drop known live payload replays BEFORE
                 // ML-DSA-65 verification. Re-check under the write lock so
                 // an entry that expired between probe and upgrade falls
@@ -14983,6 +15064,54 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         let mut topics = self.topics.write_topic(&topic).await;
         self.record_stage(PubSubStage::DedupeLockAcquire, lock_started);
         let dedupe_started = Instant::now();
+        if single_hop_only {
+            // Single-hop target-only frames (`ttl <= 1`) are kept strictly
+            // isolated from mesh dedupe/cache state (`message_cache`,
+            // `v3_seen_ids`, `replay_cache`) and mesh membership (`eager_peers`,
+            // `lazy_peers`), so a single-hop receipt never suppresses a later
+            // `ttl > 1` mesh relay/IHAVE and never triggers PRUNE/IDONTWANT.
+            let payload = match message.payload.clone() {
+                Some(payload) => payload,
+                None => {
+                    self.record_stage(PubSubStage::DedupeCheck, dedupe_started);
+                    return Err(anyhow!("EAGER missing payload"));
+                }
+            };
+            let now = Instant::now();
+            let already_delivered = topics.get(&topic).is_some_and(|state| {
+                state.has_message(&msg_id)
+                    || state.has_live_payload_replay(&payload)
+                    || state.has_live_single_hop_delivered(&payload, now)
+            });
+            if already_delivered {
+                self.record_stage(PubSubStage::DedupeCheck, dedupe_started);
+                return Ok(());
+            }
+            let _inner_proof = self.transport.migration.verify_inner(topic, &payload)?;
+            self.stage_stats.record_ingress_accepted(topic, &signer);
+            if self.apply_topic_validator(&topic, &payload) == ValidationAction::Drop {
+                self.record_stage(PubSubStage::DedupeCheck, dedupe_started);
+                return Ok(());
+            }
+            let state = topics
+                .entry(topic)
+                .or_insert_with(|| self.new_topic_state());
+            state.touch();
+            Self::record_inbound_peer_activity_for_state(
+                self.stage_stats.as_ref(),
+                topic,
+                from,
+                state,
+                now,
+                message.header.kind,
+            );
+            state.record_single_hop_delivered(&payload, now);
+            self.record_stage(PubSubStage::DedupeCheck, dedupe_started);
+            let fanout_started = Instant::now();
+            state.deliver_to_local_subscribers(from, payload, Some(msg_id));
+            self.record_stage(PubSubStage::EagerFanout, fanout_started);
+            return Ok(());
+        }
         // Re-check under the lock: a concurrent arrival of the same msg_id
         // may have been admitted while this frame was verifying. This is
         // the original duplicate branch, now reachable only post-verify —
@@ -15009,7 +15138,8 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 );
             }
             if !state.allow_duplicate_from_peer(from, now) {
-                let send_wire_prune = state.should_send_wire_prune_for_duplicate_at(from, now);
+                let send_wire_prune =
+                    !single_hop_only && state.should_send_wire_prune_for_duplicate_at(from, now);
                 self.wave2_stats
                     .duplicate_rate_limited
                     .fetch_add(1, Ordering::Relaxed);
@@ -15033,7 +15163,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             );
             // Wave 1 (#136): cap non-prunable healthy preferred eager slots to
             // min(preferred_count, 1) and apply a 10 s prune backoff.
-            if !state.is_pinned_preferred_eager_at(from, now)
+            // Single-hop target-only frames (`ttl <= 1`) never mutate mesh
+            // membership or emit wire PRUNE / IDONTWANT.
+            if !single_hop_only
+                && !state.is_pinned_preferred_eager_at(from, now)
                 && state.prune_peer_for_duplicate_at(from, now)
             {
                 self.stage_stats.record_prune();
@@ -15041,8 +15174,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                 // deficit — sticky across a later re-graft.
                 self.peer_scoring.record_mesh_pruned(topic, from);
             }
-            let send_wire_prune = state.should_send_wire_prune_for_duplicate_at(from, now);
-            let idontwant_targets: Vec<PeerId> = if payload_len >= IDONTWANT_MIN_PAYLOAD_BYTES
+            let send_wire_prune =
+                !single_hop_only && state.should_send_wire_prune_for_duplicate_at(from, now);
+            let idontwant_targets: Vec<PeerId> = if !single_hop_only
+                && payload_len >= IDONTWANT_MIN_PAYLOAD_BYTES
                 && state.message_cache.contains(&msg_id)
                 && state.claim_idontwant_emit(msg_id, now)
             {
@@ -15195,22 +15330,10 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             return Ok(());
         }
 
-        // Single-hop target-only EAGER (`ttl <= 1`, e.g. `publish_to_peer_only`)
-        // is delivered to local subscribers only: never mutate mesh membership,
-        // never forward to eager peers, never enqueue IHAVE, never serve via
-        // IWANT/anti-entropy, and never emit IDONTWANT.
-        let single_hop_only = message.header.ttl <= 1;
-        if single_hop_only {
-            state.mark_message_dropped(&msg_id);
-        }
-
         // Unknown senders enter LAZY first. Score-aware maintenance decides
         // whether they are needed in the bounded EAGER mesh.
         let now = Instant::now();
-        if !single_hop_only
-            && self.is_topic_peer_admitted(&topic, &from)
-            && state.add_new_peer_lazy(from, now)
-        {
+        if self.is_topic_peer_admitted(&topic, &from) && state.add_new_peer_lazy(from, now) {
             debug!(peer_id = %from, topic = ?topic, "Added sender to lazy_peers");
             let (pruned, grafted) = state.maintain_degree_at(now);
             if pruned > 0 {
@@ -15227,55 +15350,53 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             self.peer_scoring.note_mesh_join(topic, from);
         }
 
-        // Forward to eager_peers (except sender). DeliverOnly, LazyForward, and
-        // single-hop (`ttl <= 1`) frames withhold the forward — eager_peers is
-        // emptied so the tail's send loop is a no-op.
-        let withheld_eager: Vec<PeerId> =
-            if !single_hop_only && validator_action == ValidationAction::LazyForward {
-                state
-                    .eager_peers
-                    .iter()
-                    .filter(|&&p| p != from)
-                    .filter(|&&p| !single_sig_only || self.single_sig_servable(&topic, p))
-                    .copied()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let eager_peers: Vec<PeerId> =
-            if !single_hop_only && validator_action == ValidationAction::ForwardAndDeliver {
-                let mut filtered = Vec::new();
-                for &peer in &state.eager_peers {
-                    if peer == from {
-                        continue;
-                    }
-                    if is_v3 && !self.peer_can_receive_v3_header(peer) {
-                        self.wave2_stats
-                            .v3_egress_skipped_legacy
-                            .fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    if single_sig_only && !self.single_sig_servable(&topic, peer) {
-                        self.transport.single_sig.record_unservable();
-                        continue;
-                    }
-                    if state.peer_does_not_want(peer, &msg_id, now) {
-                        self.wave2_stats
-                            .idontwant_eager_suppressed
-                            .fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    filtered.push(peer);
+        // Forward to eager_peers (except sender). DeliverOnly and
+        // LazyForward withhold the forward — eager_peers is emptied so
+        // the tail's send loop is a no-op while everything else
+        // (delivery, mesh bookkeeping) behaves normally.
+        let withheld_eager: Vec<PeerId> = if validator_action == ValidationAction::LazyForward {
+            state
+                .eager_peers
+                .iter()
+                .filter(|&&p| p != from)
+                .filter(|&&p| !single_sig_only || self.single_sig_servable(&topic, p))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let eager_peers: Vec<PeerId> = if validator_action == ValidationAction::ForwardAndDeliver {
+            let mut filtered = Vec::new();
+            for &peer in &state.eager_peers {
+                if peer == from {
+                    continue;
                 }
-                filtered
-            } else {
-                Vec::new()
-            };
+                if is_v3 && !self.peer_can_receive_v3_header(peer) {
+                    self.wave2_stats
+                        .v3_egress_skipped_legacy
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if single_sig_only && !self.single_sig_servable(&topic, peer) {
+                    self.transport.single_sig.record_unservable();
+                    continue;
+                }
+                if state.peer_does_not_want(peer, &msg_id, now) {
+                    self.wave2_stats
+                        .idontwant_eager_suppressed
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                filtered.push(peer);
+            }
+            filtered
+        } else {
+            Vec::new()
+        };
         // Wave 2 (#137): emit lightweight IDONTWANT(msg_id) to eager mesh
         // peers (except `from`) immediately upon receiving messages >= 1 KiB
         // so concurrent in-flight duplicate pushes are cancelled.
-        let idontwant_targets: Vec<PeerId> = if !single_hop_only
-            && payload_len >= IDONTWANT_MIN_PAYLOAD_BYTES
+        let idontwant_targets: Vec<PeerId> = if payload_len >= IDONTWANT_MIN_PAYLOAD_BYTES
             && state.claim_idontwant_emit(msg_id, now)
         {
             state
@@ -15292,22 +15413,21 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         // keeps the pull path — the withheld peers become direct IHAVE
         // announce targets, so they still learn the msg_id within one
         // flush and can pull the cached copy via IWANT.
-        if !single_hop_only && validator_action == ValidationAction::LazyForward {
+        if validator_action == ValidationAction::LazyForward {
             state.queue_lazy_withheld(msg_id, &withheld_eager, true);
             self.stage_stats
                 .record_lazy_ihave_withheld_peers(withheld_eager.len());
         }
 
         // Batch msg_id to pending_ihave for lazy_peers. A DeliverOnly
-        // verdict (or single-hop frame) withholds this — lazy peers must not
-        // be teased with a digest this node refuses to serve.
+        // verdict withholds this — lazy peers must not be teased with a
+        // digest this node refuses to serve. LazyForward keeps it (the
+        // message stays serveable, so the digest is honest).
         let mut notify_critical_flush = false;
-        if !single_hop_only
-            && matches!(
-                validator_action,
-                ValidationAction::ForwardAndDeliver | ValidationAction::LazyForward
-            )
-        {
+        if matches!(
+            validator_action,
+            ValidationAction::ForwardAndDeliver | ValidationAction::LazyForward
+        ) {
             let dropped = state.push_pending_ihave(msg_id);
             self.stage_stats.record_pending_ihave_dropped(dropped);
             if self.admission.registry().priority_for(&topic) == TopicPriority::Critical {
@@ -15318,7 +15438,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
 
         // Deliver to local subscribers. Signature verification already passed
         // against the key carried in the message; msg_id is the signer-chosen
-        // wire header id (issue #100).
+        // wire header id (issue #100). If this exact payload was already
+        // delivered locally via a prior single-hop (`ttl <= 1`) receipt, skip
+        // the duplicate local delivery while still completing mesh relay/IHAVE.
         let fanout_started = Instant::now();
         let sub_count = state.subscribers.len();
         debug!(
@@ -15329,7 +15451,9 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
             len = payload.len(),
             zero_tail = payload_zero_tail(&payload),
         );
-        state.deliver_to_local_subscribers(from, payload.clone(), Some(msg_id));
+        if !state.take_live_single_hop_delivered(&payload, now) {
+            state.deliver_to_local_subscribers(from, payload.clone(), Some(msg_id));
+        }
         let delivered = state.subscribers.len();
         self.record_stage(PubSubStage::EagerFanout, fanout_started);
         debug!(
@@ -15340,10 +15464,6 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         );
 
         drop(topics); // Release lock
-
-        if single_hop_only {
-            return Ok(());
-        }
 
         if notify_critical_flush {
             self.wave2_critical_ihave_pending
@@ -17691,23 +17811,27 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         coalesce_tick: u64,
     ) -> PreparedWave2Work {
         let has_wave2 = confirmed_wave2_sessions.load(Ordering::Acquire) > 0;
+        // Consume `critical_ihave_pending` BEFORE polling `DIRTY_PENDING_IHAVE`:
+        // publishers drop `TopicShardWriteGuard` (`fetch_or(..., Release)`)
+        // before setting `critical_ihave_pending` (`store(true, Release)`).
+        // Checking with a read-only `Acquire` load first avoids an atomic RMW
+        // on clean ticks; when true, `swap(false, AcqRel)` both synchronizes
+        // with the dirty bit and avoids clobbering any concurrent store(true).
+        let has_crit = if has_wave2 && critical_ihave_pending.load(Ordering::Acquire) {
+            critical_ihave_pending.swap(false, Ordering::AcqRel)
+        } else {
+            false
+        };
         let has_dirty_grafts = topics.has_dirty(DIRTY_GRAFT_TIMER);
         let has_dirty_delayed = topics.has_dirty(DIRTY_DELAYED_IWANT);
         let has_dirty_timers = has_dirty_grafts || has_dirty_delayed;
         let has_dirty_ihave = topics.has_dirty(DIRTY_PENDING_IHAVE);
-        let has_crit = critical_ihave_pending.load(Ordering::Acquire);
         if !include_normal_bulk {
-            if !(has_dirty_timers || (has_wave2 && has_crit && has_dirty_ihave)) {
-                if has_wave2 && has_crit && !has_dirty_ihave {
-                    critical_ihave_pending.store(false, Ordering::Release);
-                }
+            if !(has_dirty_timers || (has_crit && has_dirty_ihave)) {
                 return PreparedWave2Work::default();
             }
         } else if !has_dirty_timers && !has_wave2 {
             return PreparedWave2Work::default();
-        }
-        if has_wave2 && has_crit {
-            critical_ihave_pending.store(false, Ordering::Release);
         }
 
         // Snapshot peers with live confirmed CAP_UNSIGNED_CONTROL_V1 in a
@@ -47111,6 +47235,380 @@ mod wave1_136_tests {
             stats_a.outbound_by_kind["eager"].msgs,
             "publish_to_peer_only must preserve eager_send_causes accounting"
         );
+    }
+
+    #[tokio::test]
+    async fn publish_to_peer_only_duplicate_ttl1_never_prunes_or_emits_prune_or_idontwant() {
+        let key_a = test_signing_key();
+        let key_b = test_signing_key();
+        let key_c = test_signing_key();
+        let peer_a = key_a.peer_id();
+        let peer_b = key_b.peer_id();
+        let peer_c = key_c.peer_id();
+
+        let tr_a = RecordingTransport::new(peer_a);
+        let tr_b = RecordingTransport::new(peer_b);
+        let tr_c = RecordingTransport::new(peer_c);
+        tr_a.set_connected_peer_ids(vec![peer_b, peer_c]);
+        tr_b.set_connected_peer_ids(vec![peer_a, peer_c]);
+        tr_c.set_connected_peer_ids(vec![peer_a, peer_b]);
+
+        let node_a = PlumtreePubSub::new_with_task_control(peer_a, Arc::clone(&tr_a), key_a, false);
+        let node_b = PlumtreePubSub::new_with_task_control(peer_b, Arc::clone(&tr_b), key_b, false);
+        let node_c = PlumtreePubSub::new_with_task_control(peer_c, Arc::clone(&tr_c), key_c, false);
+        store_connected_peers_snapshot(
+            node_a.connected_peers_snapshot.as_ref(),
+            Some(HashSet::from([peer_b, peer_c])),
+        );
+        store_connected_peers_snapshot(
+            node_b.connected_peers_snapshot.as_ref(),
+            Some(HashSet::from([peer_a, peer_c])),
+        );
+
+        // Negotiate Wave-2 sessions so B WOULD emit wire PRUNE and IDONTWANT
+        // on duplicate large frames if the `ttl <= 1` guards were absent.
+        let now = Instant::now();
+        negotiate_wave2_pair(&node_a, &tr_a, &node_b, &tr_b, 1, now).await;
+        negotiate_wave2_pair(&node_b, &tr_b, &node_c, &tr_c, 1, now).await;
+
+        let topic = TopicId::new([0x5b; 32]);
+        let mut sub_b = node_b.subscribe_ready(topic).await;
+        // Put BOTH A and C in B's eager_peers so duplicate-triggered pruning
+        // of A and IDONTWANT to C would both fire without the guard.
+        node_b
+            .initialize_topic_peers(topic, vec![peer_a, peer_c])
+            .await;
+
+        // Large payload (>= IDONTWANT_MIN_PAYLOAD_BYTES = 1024) so IDONTWANT
+        // threshold is exceeded.
+        let payload = Bytes::from(vec![0x55u8; IDONTWANT_MIN_PAYLOAD_BYTES + 256]);
+        let outcome = node_a
+            .publish_to_peer_only(topic, payload.clone(), peer_b, Duration::from_secs(1))
+            .await
+            .expect("target-only publish succeeds");
+        assert_eq!(outcome, TargetedPublishOutcome::Sent);
+
+        let wire_frame = tr_a
+            .sent_frames()
+            .into_iter()
+            .rev()
+            .find(|(to, _, bytes)| {
+                *to == peer_b && !inspect_message_header(bytes).is_some_and(|h| h.hop_local_control)
+            })
+            .map(|(_, _, bytes)| bytes)
+            .expect("target-only EAGER wire frame");
+
+        let frames_b_before = tr_b.sent_frames().len();
+        let sess_a = saorsa_gossip_transport::AuthenticatedSession {
+            peer: peer_a,
+            generation: 1,
+        };
+
+        // 1. First arrival: delivered once to B's subscriber, zero outbound.
+        node_b
+            .handle_authenticated_message(sess_a, wire_frame.clone())
+            .await
+            .expect("first ttl=1 arrival");
+        let (_, received) = sub_b.try_recv().expect("first arrival delivered");
+        assert_eq!(received, payload);
+
+        // 2. Second arrival (pre-verify duplicate path): must NOT prune A,
+        //    must NOT emit wire PRUNE to A, must NOT emit IDONTWANT to C,
+        //    and must NOT deliver a duplicate to B's subscriber.
+        node_b
+            .handle_authenticated_message(sess_a, wire_frame.clone())
+            .await
+            .expect("pre-verify duplicate ttl=1 arrival");
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(sub_b.try_recv().is_err(), "duplicate must not re-deliver");
+
+        // 3. Also exercise the post-verify duplicate branch by driving
+        //    `handle_eager_authenticated` directly on a registered topic where
+        //    dedupe happens AFTER signature verify.
+        let reg_spec = crate::compat::SignedKvTopic::new(
+            "fixture/ttl1-post-verify-dup",
+            crate::compat::SignedKvFamily::Delta,
+            1,
+            [peer_a],
+        )
+        .expect("reg spec");
+        let reg_topic = reg_spec.topic();
+        let mut sub_b_reg = node_b.subscribe_ready(reg_topic).await;
+        node_b
+            .initialize_topic_peers(reg_topic, vec![peer_a, peer_c])
+            .await;
+        let reg_outcome = node_a
+            .publish_to_peer_only(reg_topic, payload.clone(), peer_b, Duration::from_secs(1))
+            .await
+            .expect("target-only publish on second topic");
+        assert_eq!(reg_outcome, TargetedPublishOutcome::Sent);
+        let reg_wire = tr_a
+            .sent_frames()
+            .into_iter()
+            .rev()
+            .find(|(to, _, bytes)| {
+                *to == peer_b && !inspect_message_header(bytes).is_some_and(|h| h.hop_local_control)
+            })
+            .map(|(_, _, bytes)| bytes)
+            .expect("second target-only wire frame");
+        let reg_msg: GossipMessage = match key_cache::decode(&reg_wire) {
+            Ok(key_cache::Decoded::Full(m, _)) | Ok(key_cache::Decoded::Ref(m, _)) => m,
+            Err(_) => postcard::from_bytes(&reg_wire).expect("decode GossipMessage"),
+        };
+        assert_eq!(reg_msg.header.ttl, 1);
+        node_b
+            .handle_eager_authenticated(peer_a, reg_topic, reg_msg.clone(), Some(sess_a), None)
+            .await
+            .expect("first arrival on second topic");
+        let _ = sub_b_reg.try_recv().expect("first arrival delivered");
+        // Mark topic registered to bypass pre-verify dedupe and force the
+        // post-verify duplicate branch (which runs before `verify_inner`).
+        node_b
+            .legacy_migration()
+            .register(reg_spec)
+            .expect("register topic");
+        node_b
+            .handle_eager_authenticated(peer_a, reg_topic, reg_msg, Some(sess_a), None)
+            .await
+            .expect("post-verify duplicate ttl=1 arrival");
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            sub_b_reg.try_recv().is_err(),
+            "post-verify duplicate must not re-deliver"
+        );
+
+        // Verify zero mesh mutation, zero wire PRUNE, and zero IDONTWANT across
+        // BOTH duplicate paths.
+        for check_topic in [topic, reg_topic] {
+            let guard = node_b.topics.read_topic(&check_topic).await;
+            let state = guard.get(&check_topic).expect("topic on B");
+            assert!(
+                state.eager_peers.contains(&peer_a),
+                "duplicate ttl=1 must never prune sender A from eager_peers"
+            );
+            assert!(
+                state.eager_peers.contains(&peer_c),
+                "duplicate ttl=1 must keep peer C in eager_peers"
+            );
+            assert!(
+                state.lazy_peers.is_empty(),
+                "duplicate ttl=1 must never demote A to lazy_peers"
+            );
+        }
+        assert_eq!(
+            tr_b.sent_frames().len(),
+            frames_b_before,
+            "duplicate ttl=1 frames must emit 0 outbound PRUNE/IDONTWANT frames"
+        );
+        let w2_stats = node_b.wave2_stats();
+        assert_eq!(
+            w2_stats.wire_prune_sent, 0,
+            "duplicate ttl=1 must emit 0 wire PRUNE"
+        );
+        assert_eq!(
+            w2_stats.idontwant_sent, 0,
+            "duplicate ttl=1 must emit 0 IDONTWANT"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_to_peer_only_then_mesh_publish_relays_and_delivers_once() {
+        // Opus B1 + B2 regression:
+        // 1. `publish_to_peer_only(P, B)` followed by ordinary `publish(P)`
+        //    must STILL relay B -> C (EAGER = 1), queue `pending_ihave`, keep
+        //    A in B's `eager_peers`, and deliver to B's local subscriber
+        //    EXACTLY ONCE — for both v2 and v3 content-bound headers!
+        // 2. Ordinary `publish(Q)` followed by `publish_to_peer_only(Q, B)`
+        //    must keep A in B's `eager_peers`, emit 0 PRUNE/IDONTWANT, and
+        //    deliver Q to B's local subscriber EXACTLY ONCE.
+        for use_v3 in [false, true] {
+            let key_a = test_signing_key();
+            let key_b = test_signing_key();
+            let key_c = test_signing_key();
+            let peer_a = key_a.peer_id();
+            let peer_b = key_b.peer_id();
+            let peer_c = key_c.peer_id();
+
+            let tr_a = RecordingTransport::new(peer_a);
+            let tr_b = RecordingTransport::new(peer_b);
+            let tr_c = RecordingTransport::new(peer_c);
+            tr_a.set_connected_peer_ids(vec![peer_b, peer_c]);
+            tr_b.set_connected_peer_ids(vec![peer_a, peer_c]);
+            tr_c.set_connected_peer_ids(vec![peer_a, peer_b]);
+
+            let node_a =
+                PlumtreePubSub::new_with_task_control(peer_a, Arc::clone(&tr_a), key_a, false);
+            let node_b =
+                PlumtreePubSub::new_with_task_control(peer_b, Arc::clone(&tr_b), key_b, false);
+            let node_c =
+                PlumtreePubSub::new_with_task_control(peer_c, Arc::clone(&tr_c), key_c, false);
+            if use_v3 {
+                node_a.set_content_bound_msg_id_policy(ContentBoundMsgIdPolicy::PublishV3);
+                node_b.set_content_bound_msg_id_policy(ContentBoundMsgIdPolicy::PublishV3);
+                node_c.set_content_bound_msg_id_policy(ContentBoundMsgIdPolicy::PublishV3);
+            }
+            store_connected_peers_snapshot(
+                node_a.connected_peers_snapshot.as_ref(),
+                Some(HashSet::from([peer_b, peer_c])),
+            );
+            store_connected_peers_snapshot(
+                node_b.connected_peers_snapshot.as_ref(),
+                Some(HashSet::from([peer_a, peer_c])),
+            );
+
+            let now = Instant::now();
+            negotiate_wave2_pair(&node_a, &tr_a, &node_b, &tr_b, 1, now).await;
+            negotiate_wave2_pair(&node_b, &tr_b, &node_c, &tr_c, 1, now).await;
+
+            let topic = TopicId::new([if use_v3 { 0x6c } else { 0x6b }; 32]);
+            let mut sub_b = node_b.subscribe_ready(topic).await;
+            // A has B in eager_peers; B has A and C in eager_peers.
+            node_a.initialize_topic_peers(topic, vec![peer_b]).await;
+            node_b
+                .initialize_topic_peers(topic, vec![peer_a, peer_c])
+                .await;
+
+            let sess_a = saorsa_gossip_transport::AuthenticatedSession {
+                peer: peer_a,
+                generation: 1,
+            };
+            let take_latest_eager_to_b = |tr: &RecordingTransport| -> Bytes {
+                tr.sent_frames()
+                    .into_iter()
+                    .rev()
+                    .find(|(to, _, bytes)| {
+                        *to == peer_b
+                            && !inspect_message_header(bytes).is_some_and(|h| h.hop_local_control)
+                    })
+                    .map(|(_, _, bytes)| bytes)
+                    .expect("EAGER wire frame to B")
+            };
+
+            // --- Case 1 (B1): target-only(P, B), then ordinary mesh publish(P) ---
+            let payload_p = Bytes::from(vec![0x33u8; IDONTWANT_MIN_PAYLOAD_BYTES + 128]);
+            assert_eq!(
+                node_a
+                    .publish_to_peer_only(topic, payload_p.clone(), peer_b, Duration::from_secs(1))
+                    .await
+                    .expect("target-only P"),
+                TargetedPublishOutcome::Sent
+            );
+            let frame_p_ttl1 = take_latest_eager_to_b(&tr_a);
+            let b_to_c_before = tr_b
+                .sent_frames_of_kind_to(peer_c, MessageKind::Eager)
+                .len();
+            node_b
+                .handle_authenticated_message(sess_a, frame_p_ttl1)
+                .await
+                .expect("B handles ttl=1 P");
+            let (_, got_p) = sub_b
+                .try_recv()
+                .expect("B subscriber receives P on target-only");
+            assert_eq!(got_p, payload_p);
+            assert_eq!(
+                tr_b.sent_frames_of_kind_to(peer_c, MessageKind::Eager)
+                    .len(),
+                b_to_c_before,
+                "ttl=1 P must not relay to C yet (use_v3={use_v3})"
+            );
+
+            // Now A publishes the exact same payload P to the mesh (ttl = 10).
+            node_a
+                .publish_local(topic, payload_p.clone())
+                .await
+                .expect("mesh publish P");
+            let frame_p_mesh = take_latest_eager_to_b(&tr_a);
+            node_b
+                .handle_authenticated_message(sess_a, frame_p_mesh)
+                .await
+                .expect("B handles mesh P");
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                tr_b.sent_frames_of_kind_to(peer_c, MessageKind::Eager)
+                    .len(),
+                b_to_c_before + 1,
+                "mesh publish(P) after target-only(P) MUST relay EAGER B -> C (use_v3={use_v3})"
+            );
+            assert!(
+                sub_b.try_recv().is_err(),
+                "B local subscriber must receive P exactly once (use_v3={use_v3})"
+            );
+            {
+                let guard = node_b.topics.read_topic(&topic).await;
+                let state = guard.get(&topic).expect("topic on B");
+                assert!(
+                    state.eager_peers.contains(&peer_a),
+                    "A must remain eager at B after target-only(P) -> mesh(P) (use_v3={use_v3})"
+                );
+                assert!(
+                    !state.pending_ihave.is_empty(),
+                    "mesh publish(P) must queue pending_ihave at B (use_v3={use_v3})"
+                );
+            }
+
+            // --- Case 2 (B2): ordinary mesh publish(Q), then target-only(Q, B) ---
+            let payload_q = Bytes::from(vec![0x44u8; IDONTWANT_MIN_PAYLOAD_BYTES + 128]);
+            node_a
+                .publish_local(topic, payload_q.clone())
+                .await
+                .expect("mesh publish Q");
+            let frame_q_mesh = take_latest_eager_to_b(&tr_a);
+            node_b
+                .handle_authenticated_message(sess_a, frame_q_mesh)
+                .await
+                .expect("B handles mesh Q");
+            let (_, got_q) = sub_b.try_recv().expect("B subscriber receives Q on mesh");
+            assert_eq!(got_q, payload_q);
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+
+            let prunes_before = node_b.wave2_stats().wire_prune_sent;
+            let idw_before = node_b.wave2_stats().idontwant_sent;
+            assert_eq!(
+                node_a
+                    .publish_to_peer_only(topic, payload_q.clone(), peer_b, Duration::from_secs(1))
+                    .await
+                    .expect("target-only Q"),
+                TargetedPublishOutcome::Sent
+            );
+            let frame_q_ttl1 = take_latest_eager_to_b(&tr_a);
+            node_b
+                .handle_authenticated_message(sess_a, frame_q_ttl1)
+                .await
+                .expect("B handles ttl=1 Q after mesh Q");
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                sub_b.try_recv().is_err(),
+                "target-only(Q) after mesh(Q) must not re-deliver Q (use_v3={use_v3})"
+            );
+            {
+                let guard = node_b.topics.read_topic(&topic).await;
+                let state = guard.get(&topic).expect("topic on B");
+                assert!(
+                    state.eager_peers.contains(&peer_a),
+                    "target-only(Q) after mesh(Q) must never demote A from eager (use_v3={use_v3})"
+                );
+            }
+            assert_eq!(
+                node_b.wave2_stats().wire_prune_sent,
+                prunes_before,
+                "target-only(Q) after mesh(Q) must emit 0 wire PRUNE (use_v3={use_v3})"
+            );
+            assert_eq!(
+                node_b.wave2_stats().idontwant_sent,
+                idw_before,
+                "target-only(Q) after mesh(Q) must emit 0 IDONTWANT (use_v3={use_v3})"
+            );
+        }
     }
 
     #[tokio::test]

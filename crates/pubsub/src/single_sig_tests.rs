@@ -1951,3 +1951,81 @@ async fn mixed_mesh_upgrade_probes_session_peers_without_deadlock_and_rearms_iha
         );
     }
 }
+
+#[tokio::test]
+async fn target_only_v3_frame_bypasses_single_sig_and_preserves_single_hop_ttl() {
+    let origin_key = test_signing_key();
+    let validator = EnvelopeValidator::new(&[&origin_key]);
+    let topic = TopicId::new([0x68; 32]);
+    let a = Node::new(true);
+    let b = Node::new(true);
+    let c = Node::new(true);
+    pair(&a, &b).await;
+    pair(&b, &c).await;
+    register(&[&a, &b, &c], topic, &validator);
+    a.set_peers(topic, &[b.id()], &[]).await;
+    b.set_peers(topic, &[c.id()], &[]).await;
+    let mut sub_b = b.ps.subscribe_ready(topic).await;
+
+    // Positive control: a normal v3 publish (ttl = 10) on this single-sig
+    // eligible topic DOES emit a single-sig frame.
+    let normal_env = seal(
+        &origin_key,
+        origin_key.peer_id(),
+        topic,
+        now_secs(),
+        b"normal-mesh-v3",
+    );
+    a.ps.publish_local(topic, normal_env)
+        .await
+        .expect("normal publish");
+    let normal_frame = a.frames_to(b.id()).pop().expect("normal frame to B");
+    assert!(
+        sgss(&normal_frame),
+        "positive control: normal v3 ttl=10 frame must use single-sig"
+    );
+
+    // Target-only v3 publish (ttl = 1): `single_sig_frame_for` must return
+    // None so the authenticated `MessageHeader { ttl: 1 }` is preserved intact
+    // on the wire instead of being replaced by `SYNTHETIC_TTL = 10`.
+    let target_env = seal(
+        &origin_key,
+        origin_key.peer_id(),
+        topic,
+        now_secs().saturating_add(1),
+        b"target-only-v3-ttl1",
+    );
+    let before_to_b = a.frames_to(b.id()).len();
+    let outcome =
+        a.ps.publish_to_peer_only(topic, target_env.clone(), b.id(), Duration::from_secs(1))
+            .await
+            .expect("target-only v3 publish");
+    assert_eq!(outcome, TargetedPublishOutcome::Sent);
+    let all_to_b = a.frames_to(b.id());
+    assert_eq!(all_to_b.len(), before_to_b + 1);
+    let target_frame = all_to_b.last().expect("target-only frame").clone();
+    assert!(
+        !sgss(&target_frame),
+        "ttl <= 1 target-only v3 frame must NEVER be collapsed into a single-sig frame"
+    );
+    let decoded: GossipMessage = match key_cache::decode(&target_frame) {
+        Ok(key_cache::Decoded::Full(m, _)) | Ok(key_cache::Decoded::Ref(m, _)) => m,
+        Err(_) => postcard::from_bytes(&target_frame).expect("decode v3 EAGER"),
+    };
+    assert_eq!(decoded.header.version, 3);
+    assert_eq!(decoded.header.ttl, 1);
+
+    // End-to-end proof: delivering the target-only v3 frame to B delivers to
+    // B's local subscriber and sends ZERO frames to C.
+    let c_frames_before = b.frames_to(c.id()).len();
+    b.receive_from(&a, target_frame)
+        .await
+        .expect("B handles v3 ttl=1 frame");
+    let (_, delivered) = sub_b.try_recv().expect("B subscriber receives v3 ttl=1");
+    assert_eq!(delivered, target_env);
+    assert_eq!(
+        b.frames_to(c.id()).len(),
+        c_frames_before,
+        "B must not forward v3 ttl=1 frame to C"
+    );
+}

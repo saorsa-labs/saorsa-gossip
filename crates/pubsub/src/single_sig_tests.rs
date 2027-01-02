@@ -1777,3 +1777,171 @@ async fn mixed_mesh_late_signed_v3_duplicate_upgrades_cached_message_once_and_ra
         "per-peer upgrade token bucket must cap outer ML-DSA verifications (attempts={flood_attempts}, max_with_refill={max_with_refill})"
     );
 }
+
+#[tokio::test]
+async fn mixed_mesh_upgrade_probes_session_peers_without_deadlock_and_rearms_ihave() {
+    let origin_key = test_signing_key();
+    let validator = EnvelopeValidator::new(&[&origin_key]);
+    let topic = TopicId::new([0x76; 32]);
+
+    // Case A (B1 regression): all topic mesh peers are SGSS-capable, plus a 3rd SGSS session.
+    // Signed v3 duplicate must walk `key_cache.sessions()` without self-deadlocking `key_cache`,
+    // see zero non-SGSS peers, and spend 0 outer ML-DSA verifications.
+    let pure_relay = Node::new(true);
+    let sgss_a = Node::new(true);
+    let sgss_b = Node::new(true);
+    let sgss_c = Node::new(true);
+    for peer in [&sgss_a, &sgss_b, &sgss_c] {
+        pair(&pure_relay, peer).await;
+    }
+    register(&[&pure_relay, &sgss_a, &sgss_b, &sgss_c], topic, &validator);
+    pure_relay.set_peers(topic, &[sgss_c.id()], &[]).await;
+
+    let env_a = seal(
+        &origin_key,
+        origin_key.peer_id(),
+        topic,
+        now_secs(),
+        b"pure-sgss",
+    );
+    let id_a = content_id(topic, &env_a);
+    pure_relay
+        .receive_from(&sgss_a, single_sig::encode(&topic, &env_a).expect("encode"))
+        .await
+        .expect("accept sgss");
+    let verifies_before = pure_relay
+        .ps
+        .verify_by_kind_stats()
+        .for_kind(MessageKind::Eager)
+        .attempts;
+    let signed_from_b = signed_v3_raw(&sgss_b.ps.signing_key, topic, &env_a);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        pure_relay.receive_from(&sgss_b, signed_from_b),
+    )
+    .await
+    .expect("must not deadlock on key_cache mutex")
+    .expect("duplicate accepted");
+    assert_eq!(
+        pure_relay
+            .ps
+            .verify_by_kind_stats()
+            .for_kind(MessageKind::Eager)
+            .attempts,
+        verifies_before,
+        "uniform SGSS mesh must spend zero outer verifications on signed duplicates"
+    );
+    assert_eq!(
+        pure_relay.cached_single_sig_only(topic, &id_a).await,
+        Some(true)
+    );
+
+    // Case B (B1 regression + unjoined session): topic mesh has ONLY SGSS peer `sgss_c`,
+    // while `unjoined_v3` is in `key_cache.sessions()` (not in eager_peers or lazy_peers).
+    // Signed v3 duplicate must walk `key_cache.sessions()` without deadlock, upgrade cache,
+    // and let `unjoined_v3` pull via IWANT.
+    let unjoined_v3 = Node::new(false);
+    pair(&pure_relay, &unjoined_v3).await;
+    let mut unjoined_rx = unjoined_v3.ps.subscribe_ready(topic).await;
+    let env_b = seal(
+        &origin_key,
+        origin_key.peer_id(),
+        topic,
+        now_secs(),
+        b"unjoined-session-upgrade",
+    );
+    let id_b = content_id(topic, &env_b);
+    pure_relay
+        .receive_from(&sgss_a, single_sig::encode(&topic, &env_b).expect("encode"))
+        .await
+        .expect("accept sgss b");
+    assert_eq!(
+        pure_relay.cached_single_sig_only(topic, &id_b).await,
+        Some(true)
+    );
+    let signed_b = signed_v3_raw(&sgss_b.ps.signing_key, topic, &env_b);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        pure_relay.receive_from(&sgss_b, signed_b),
+    )
+    .await
+    .expect("must not deadlock when non-SGSS peer is only in key_cache.sessions()")
+    .expect("upgrade duplicate accepted");
+    assert_eq!(
+        pure_relay.cached_single_sig_only(topic, &id_b).await,
+        Some(false)
+    );
+    pure_relay
+        .ps
+        .handle_iwant(unjoined_v3.id(), topic, vec![id_b])
+        .await
+        .expect("iwant from unjoined v3 peer");
+    let served = pure_relay.frames_to(unjoined_v3.id());
+    assert_eq!(served.len(), 1);
+    unjoined_v3
+        .receive_from(&pure_relay, served[0].clone())
+        .await
+        .expect("unjoined v3 peer verifies upgraded frame");
+    assert_eq!(unjoined_rx.try_recv().expect("delivered").1, env_b);
+
+    // Case C: IHAVE flush ran BEFORE upgrade (marking `msg_id` handed off / skipped for non-SGSS
+    // lazy & eager peers); late signed v3 upgrade clears `ihave_advertised` and re-arms IHAVE!
+    let relay2 = Node::new(true);
+    let old_eager = Node::new(false);
+    let old_lazy = Node::new(false);
+    for peer in [&sgss_a, &sgss_b, &old_eager, &old_lazy] {
+        pair(&relay2, peer).await;
+    }
+    register(&[&relay2], topic, &validator);
+    relay2
+        .set_peers(topic, &[old_eager.id()], &[old_lazy.id()])
+        .await;
+    let env_c = seal(
+        &origin_key,
+        origin_key.peer_id(),
+        topic,
+        now_secs(),
+        b"rearm-ihave-after-upgrade",
+    );
+    let id_c = content_id(topic, &env_c);
+    relay2
+        .receive_from(&sgss_a, single_sig::encode(&topic, &env_c).expect("encode"))
+        .await
+        .expect("accept sgss c");
+    relay2
+        .ps
+        .drive_wave2_flush_at(Instant::now(), true, 0)
+        .await;
+    settle().await;
+    for old in [&old_eager, &old_lazy] {
+        assert!(
+            relay2
+                .all_frames_to(old.id())
+                .iter()
+                .all(|frame| !offers(frame, &id_c, &env_c)),
+            "must not offer unservable SGSS id before upgrade"
+        );
+    }
+    relay2.tr.clear_sent();
+    relay2
+        .receive_from(
+            &sgss_b,
+            signed_v3_raw(&sgss_b.ps.signing_key, topic, &env_c),
+        )
+        .await
+        .expect("upgrade c");
+    relay2
+        .ps
+        .drive_wave2_flush_at(Instant::now(), true, 0)
+        .await;
+    settle().await;
+    for old in [&old_eager, &old_lazy] {
+        assert!(
+            relay2
+                .all_frames_to(old.id())
+                .iter()
+                .any(|frame| offers(frame, &id_c, &env_c)),
+            "upgraded entry must re-arm IHAVE advertisement to previously skipped non-SGSS peers"
+        );
+    }
+}

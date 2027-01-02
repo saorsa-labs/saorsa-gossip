@@ -13897,13 +13897,18 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         {
             return true;
         }
-        self.key_cache.lock().is_ok_and(|cache| {
-            cache
-                .sessions()
-                .into_iter()
-                .map(|session| session.peer)
-                .any(needs_signed)
-        })
+        let session_peers: Vec<PeerId> = self
+            .key_cache
+            .lock()
+            .map(|cache| {
+                cache
+                    .sessions()
+                    .into_iter()
+                    .map(|session| session.peer)
+                    .collect()
+            })
+            .unwrap_or_default();
+        session_peers.into_iter().any(needs_signed)
     }
 
     fn apply_cached_single_sig_upgrade(
@@ -13974,7 +13979,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
         if !newly_servable_eager.is_empty() {
             state.queue_lazy_withheld(msg_id, &newly_servable_eager, true);
         }
-        if has_newly_servable_lazy {
+        if has_newly_servable_lazy && !state.pending_ihave.contains(&msg_id) {
             let dropped = state.push_pending_ihave(msg_id);
             self.stage_stats.record_pending_ihave_dropped(dropped);
         }

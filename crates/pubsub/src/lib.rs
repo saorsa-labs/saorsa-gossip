@@ -8728,8 +8728,8 @@ impl ShardedTopicMap {
         topic: TopicId,
         peer: PeerId,
         msg_ids: Vec<MessageIdType>,
+        now: Instant,
     ) {
-        let now = Instant::now();
         let shard_idx = self.shard_index(&topic);
         if let Ok(mut guard) = self.shards[shard_idx].try_write() {
             if let Some(state) = guard.get_mut(&topic) {
@@ -17377,6 +17377,7 @@ impl<T: GossipTransport + 'static> PlumtreePubSub<T> {
                     task.topic,
                     task.peer,
                     task.msg_ids,
+                    Instant::now(),
                 );
                 continue;
             }

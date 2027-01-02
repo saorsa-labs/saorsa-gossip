@@ -1658,9 +1658,13 @@ fn make_signed_eager(
     }
 }
 
+fn p1_test_now() -> Instant {
+    TopicState::new().last_activity
+}
+
 #[tokio::test]
 async fn p1_5_delayed_iwant_cancels_on_wave2_eager_and_fetches_legacy_only_message() {
-    let now = Instant::now();
+    let now = p1_test_now();
     let topic = TopicId::new([0xa1; 32]);
     let local_key = test_signing_key();
     let wave2_key = test_signing_key();
@@ -1821,7 +1825,7 @@ async fn p1_5_delayed_iwant_cancels_on_wave2_eager_and_fetches_legacy_only_messa
 
 #[tokio::test]
 async fn p1_5_handshake_hold_clamps_srtt_wakes_early_on_confirm_and_skips_critical() {
-    let now = Instant::now();
+    let now = p1_test_now();
     let normal_topic = TopicId::new([0xa2; 32]);
     let critical_topic = TopicId::new([0xa3; 32]);
     let local_key = test_signing_key();
@@ -1933,7 +1937,7 @@ async fn p1_5_handshake_hold_clamps_srtt_wakes_early_on_confirm_and_skips_critic
 
 #[test]
 fn p1_5_capped_capabilities_reprobe_stops_after_60s_10m_1h_and_preserves_flags() {
-    let now = Instant::now();
+    let now = p1_test_now();
     let peer = session(test_peer_id(77), 1);
     let mut cache = KeyCache::default();
     cache.observe_session(peer, now);
@@ -1990,7 +1994,7 @@ fn p1_5_capped_capabilities_reprobe_stops_after_60s_10m_1h_and_preserves_flags()
 
 #[tokio::test]
 async fn p1_5_free_batch_as_confirmation_heals_lost_echo_with_zero_bytes_and_skips_resync() {
-    let now = Instant::now();
+    let now = p1_test_now();
     let topic = TopicId::new([0xa4; 32]);
     let local_key = test_signing_key();
     let peer_key = test_signing_key();
@@ -2069,7 +2073,7 @@ async fn p1_5_free_batch_as_confirmation_heals_lost_echo_with_zero_bytes_and_ski
 
 #[tokio::test]
 async fn p1_5_signed_control_sent_diagnostic_reasons_cover_all_seven_buckets() {
-    let now = Instant::now();
+    let now = p1_test_now();
     let topic = TopicId::new([0xa5; 32]);
     let local_key = test_signing_key();
     let local_tr = RecordingTransport::new(local_key.peer_id());
@@ -2322,7 +2326,7 @@ async fn p1_6_unsigned_key_control_in_sgcb_after_confirmation_and_07x_compat() {
 
     // Wire compatibility with existing 0.7.16 peers (which lack CAP_UNSIGNED_KEY_CONTROL_V1):
     // KeyCache Ack MUST fall back to signed Ping while hop control stays unsigned.
-    let now = Instant::now();
+    let now = p1_test_now();
     let peer_0716 = test_peer_id(88);
     let s_0716 = session(peer_0716, 1);
     pair.transports[0].set_session(peer_0716, 1);
@@ -2373,7 +2377,7 @@ async fn p1_6_unsigned_key_control_in_sgcb_after_confirmation_and_07x_compat() {
 #[tokio::test]
 async fn p1_7_anti_entropy_digest_returns_response_capped_at_64_and_filters_both_directions_via_has_message(
 ) {
-    let now = Instant::now();
+    let now = p1_test_now();
     let topic = TopicId::new([0xa7; 32]);
     let key_a = test_signing_key();
     let key_b = test_signing_key();
@@ -2535,7 +2539,7 @@ async fn p1_7_anti_entropy_digest_returns_response_capped_at_64_and_filters_both
 
 #[tokio::test]
 async fn p1_5_delayed_iwant_critical_cap_saturation_never_strands_outstanding_iwants() {
-    let now = Instant::now();
+    let now = p1_test_now();
     let topic = TopicId::new([0xa8; 32]);
     let local_key = test_signing_key();
     let legacy_a = test_peer_id(91);

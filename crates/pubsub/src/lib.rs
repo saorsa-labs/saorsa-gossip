@@ -34840,7 +34840,7 @@ mod tests {
 
         // Once the detached IWANT-serve task has finished releasing its reply
         // claim, subsequent clean flush ticks must acquire ZERO topic locks.
-        for _ in 0..20 {
+        for _ in 0..256 {
             if !pubsub
                 .topics
                 .has_dirty(DIRTY_PENDING_IHAVE | DIRTY_LEGACY_CONTROL)
@@ -34848,7 +34848,6 @@ mod tests {
                 break;
             }
             tokio::task::yield_now().await;
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         pubsub
             .topics
@@ -47267,7 +47266,7 @@ mod wave1_136_tests {
 
         // Negotiate Wave-2 sessions so B WOULD emit wire PRUNE and IDONTWANT
         // on duplicate large frames if the `ttl <= 1` guards were absent.
-        let now = Instant::now();
+        let now = TopicState::new().last_activity;
         negotiate_wave2_pair(&node_a, &tr_a, &node_b, &tr_b, 1, now).await;
         negotiate_wave2_pair(&node_b, &tr_b, &node_c, &tr_c, 1, now).await;
 
@@ -47460,7 +47459,7 @@ mod wave1_136_tests {
                 Some(HashSet::from([peer_a, peer_c])),
             );
 
-            let now = Instant::now();
+            let now = TopicState::new().last_activity;
             negotiate_wave2_pair(&node_a, &tr_a, &node_b, &tr_b, 1, now).await;
             negotiate_wave2_pair(&node_b, &tr_b, &node_c, &tr_c, 1, now).await;
 
@@ -47633,7 +47632,7 @@ mod wave1_136_tests {
 
         // Establish a live confirmed Wave-2 session so `has_wave2 == true` on
         // 300 ms coalesce ticks (worst case for idle fleet scans).
-        let now = Instant::now();
+        let now = TopicState::new().last_activity;
         let w2_session = saorsa_gossip_transport::AuthenticatedSession {
             peer: w2_peer,
             generation: 1,
